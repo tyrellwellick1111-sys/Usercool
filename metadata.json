@@ -1,0 +1,10 @@
+{
+  "name": "Project Jarvis",
+  "description": "Responsive web-based AI command workspace with voice I/O, persistent memory architecture, and modular Gemini AI agents.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
