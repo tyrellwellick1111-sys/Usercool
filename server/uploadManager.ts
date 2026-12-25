@@ -1,13 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { sanitizeText } from '../src/shared/jarvisLogic.ts';
+import { extractSafeErrorTelemetry, sanitizeText } from '../src/shared/jarvisLogic.ts';
 import type { UploadedFileRef, UploadStatusResponse } from '../src/shared/types.ts';
 import {
   ABANDONED_UPLOAD_TTL_MS,
   type AttachmentKind,
+  buildGeminiFileDeleteFailureMessage,
   classifyUploadOrGeminiFileError,
   computeGeminiExpiryIso,
+  extractGeminiFileName,
   getLimitLabelForKind,
   getMaxBytesForKind,
   inspectMagicBytes,
@@ -378,12 +380,110 @@ export class ChunkedUploadManager {
     };
   }
 
-  async cancelUpload(userKey: string, uploadId: string): Promise<{ cancelled: true }> {
+  async deleteGeminiFile(ref: {
+    geminiFileName?: string | null;
+    fileUri?: string | null;
+    name?: string | null;
+  }): Promise<{
+    deleted: boolean;
+    alreadyGone?: boolean;
+    geminiFileName?: string;
+    error?: string;
+  }> {
+    const resourceName = extractGeminiFileName(ref);
+    if (!resourceName) {
+      return { deleted: false };
+    }
+    const label = sanitizeText(ref.name ?? '', 80) || resourceName;
+    if (!this.geminiConfigured()) {
+      return {
+        deleted: false,
+        geminiFileName: resourceName,
+        error: buildGeminiFileDeleteFailureMessage(label),
+      };
+    }
+    if (typeof this.filesClient.files.delete !== 'function') {
+      return {
+        deleted: false,
+        geminiFileName: resourceName,
+        error: buildGeminiFileDeleteFailureMessage(label),
+      };
+    }
+
+    try {
+      await this.filesClient.files.delete({ name: resourceName });
+      return { deleted: true, geminiFileName: resourceName };
+    } catch (err) {
+      const e = err as { status?: number; code?: string | number; message?: string };
+      const status = typeof e?.status === 'number' ? e.status : Number(e?.code);
+      const msg = String(e?.message ?? '').toLowerCase();
+      if (
+        status === 404 ||
+        msg.includes('not found') ||
+        msg.includes('not_found') ||
+        msg.includes('404')
+      ) {
+        return { deleted: true, alreadyGone: true, geminiFileName: resourceName };
+      }
+      console.warn(
+        '[Jarvis Uploads] Failed to delete Gemini file:',
+        extractSafeErrorTelemetry(err)
+      );
+      return {
+        deleted: false,
+        geminiFileName: resourceName,
+        error: buildGeminiFileDeleteFailureMessage(label),
+      };
+    }
+  }
+
+  async deleteGeminiFiles(
+    refs: ReadonlyArray<{
+      geminiFileName?: string | null;
+      fileUri?: string | null;
+      name?: string | null;
+    }>
+  ): Promise<{ deletedCount: number; warnings: string[] }> {
+    const seen = new Set<string>();
+    let deletedCount = 0;
+    const warnings: string[] = [];
+
+    for (const ref of refs) {
+      const resourceName = extractGeminiFileName(ref);
+      if (!resourceName || seen.has(resourceName)) continue;
+      seen.add(resourceName);
+      const outcome = await this.deleteGeminiFile(ref);
+      if (outcome.deleted) {
+        deletedCount += 1;
+      } else if (outcome.error) {
+        warnings.push(outcome.error);
+      }
+    }
+
+    return { deletedCount, warnings };
+  }
+
+  async cancelUpload(
+    userKey: string,
+    uploadId: string
+  ): Promise<{ cancelled: true; fileDeleted?: boolean; fileDeleteWarning?: string }> {
     const session = this.requireOwnedSession(userKey, uploadId);
     session.status = 'cancelled';
     session.lastActivityAtMs = this.now();
     this.releaseActiveLock(session);
     await this.safeRemoveTempFile(session.tempPath);
+    if (session.geminiFileName || session.geminiUri) {
+      const del = await this.deleteGeminiFile({
+        geminiFileName: session.geminiFileName,
+        fileUri: session.geminiUri,
+        name: session.name,
+      });
+      return {
+        cancelled: true,
+        fileDeleted: del.deleted,
+        ...(del.error ? { fileDeleteWarning: del.error } : {}),
+      };
+    }
     return { cancelled: true };
   }
 
@@ -457,6 +557,11 @@ export class ChunkedUploadManager {
           return this.finalizeActiveSession(session, uploaded);
         }
         if (uploaded.state === 'FAILED') {
+          await this.deleteGeminiFile({
+            geminiFileName: session.geminiFileName,
+            fileUri: session.geminiUri,
+            name: session.name,
+          });
           const msg = uploaded.error?.message || 'Gemini rejected this uploaded file.';
           throw new Error(msg);
         }
@@ -479,6 +584,11 @@ export class ChunkedUploadManager {
           return this.finalizeActiveSession(session, meta);
         }
         if (meta.state === 'FAILED') {
+          await this.deleteGeminiFile({
+            geminiFileName: session.geminiFileName,
+            fileUri: session.geminiUri,
+            name: session.name,
+          });
           const errDetail = meta.error?.message || 'Gemini could not process this file.';
           const classified = classifyUploadOrGeminiFileError(new Error(errDetail));
           session.status = 'error';
@@ -561,6 +671,14 @@ export class ChunkedUploadManager {
         ageMs >= ABANDONED_UPLOAD_TTL_MS * 2;
 
       if (isAbandoned || isOldTerminal) {
+        // Only auto-delete Gemini remote files for abandoned/incomplete sessions, never active chat files
+        if (isAbandoned && (session.geminiFileName || session.geminiUri)) {
+          await this.deleteGeminiFile({
+            geminiFileName: session.geminiFileName,
+            fileUri: session.geminiUri,
+            name: session.name,
+          });
+        }
         await this.safeRemoveTempFile(session.tempPath);
         this.releaseActiveLock(session);
         this.sessions.delete(id);

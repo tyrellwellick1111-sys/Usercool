@@ -1,12 +1,23 @@
 import { Eye, EyeOff, KeyRound, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { OfflineBanner } from './OfflineBanner';
 import { PWAInstallControl } from './PWAInstallControl';
+
+function formatRemainingLockout(totalSeconds: number): string {
+  const safe = Math.max(0, Math.ceil(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins > 0) {
+    return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  }
+  return `${secs}s`;
+}
 
 interface AuthGateProps {
   setupRequired: boolean;
   source: 'env' | 'claimed' | 'none';
   isDark: boolean;
+  initialRetryAfterSec?: number;
   onToggleTheme: () => void;
   onAuthenticated: (token: string, source: 'env' | 'claimed') => void;
 }
@@ -15,6 +26,7 @@ export function AuthGate({
   setupRequired,
   source,
   isDark,
+  initialRetryAfterSec = 0,
   onToggleTheme,
   onAuthenticated,
 }: AuthGateProps) {
@@ -23,9 +35,30 @@ export function AuthGate({
   const [showPasscode, setShowPasscode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lockoutRemainingSec, setLockoutRemainingSec] = useState<number>(() =>
+    Math.max(0, Math.ceil(initialRetryAfterSec))
+  );
+
+  useEffect(() => {
+    const incoming = Math.max(0, Math.ceil(initialRetryAfterSec));
+    if (incoming > 0) {
+      setLockoutRemainingSec(incoming);
+    }
+  }, [initialRetryAfterSec]);
+
+  useEffect(() => {
+    if (lockoutRemainingSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setLockoutRemainingSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [lockoutRemainingSec > 0]);
+
+  const isLocked = !setupRequired && lockoutRemainingSec > 0;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLocked) return;
     setError(null);
 
     const trimmed = passcode.trim();
@@ -64,13 +97,34 @@ export function AuthGate({
         token?: string;
         source?: 'env' | 'claimed';
         error?: string;
+        locked?: boolean;
+        retryAfterSec?: number;
+        remainingAttempts?: number;
       };
 
       if (!res.ok || !data.token) {
+        if (data.locked && typeof data.retryAfterSec === 'number' && data.retryAfterSec > 0) {
+          setLockoutRemainingSec(Math.max(1, Math.ceil(data.retryAfterSec)));
+          setError(null);
+          return;
+        }
+        if (
+          res.status === 401 &&
+          typeof data.remainingAttempts === 'number' &&
+          data.remainingAttempts > 0
+        ) {
+          const attemptsLabel =
+            data.remainingAttempts === 1 ? '1 attempt' : `${data.remainingAttempts} attempts`;
+          setError(
+            `${data.error || 'Invalid workspace passcode.'} ${attemptsLabel} remaining before a 15-minute lockout.`
+          );
+          return;
+        }
         setError(data.error || 'Authentication failed. Please try again.');
         return;
       }
 
+      setLockoutRemainingSec(0);
       setPasscode('');
       setConfirmPasscode('');
       onAuthenticated(data.token, data.source ?? (source === 'env' ? 'env' : 'claimed'));
@@ -129,7 +183,21 @@ export function AuthGate({
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {error && (
+            {isLocked && (
+              <div
+                role="alert"
+                data-testid="auth-lockout-banner"
+                className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs text-amber-800 dark:text-amber-200"
+              >
+                Too many wrong passcode attempts. Login is temporarily blocked. Try again in{' '}
+                <span className="font-mono font-semibold tabular-nums">
+                  {formatRemainingLockout(lockoutRemainingSec)}
+                </span>
+                .
+              </div>
+            )}
+
+            {!isLocked && error && (
               <div
                 role="alert"
                 className="px-3.5 py-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300"
@@ -151,16 +219,18 @@ export function AuthGate({
                   type={showPasscode ? 'text' : 'password'}
                   value={passcode}
                   onChange={(e) => setPasscode(e.target.value)}
+                  disabled={submitting || isLocked}
                   autoComplete={setupRequired ? 'new-password' : 'current-password'}
                   autoFocus
                   placeholder={setupRequired ? 'Minimum 8 characters' : 'Enter passcode'}
-                  className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-sm text-slate-900 dark:text-slate-100 focus:outline-2 focus:outline-blue-500"
+                  className="w-full min-h-[44px] pl-3.5 pr-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-sm text-slate-900 dark:text-slate-100 disabled:opacity-60 focus:outline-2 focus:outline-blue-500"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPasscode((prev) => !prev)}
+                  disabled={isLocked}
                   aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
-                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] rounded-lg text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 inline-flex items-center justify-center"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] rounded-lg text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 disabled:opacity-50 inline-flex items-center justify-center"
                 >
                   {showPasscode ? (
                     <EyeOff className="w-4 h-4" aria-hidden="true" />
@@ -193,18 +263,20 @@ export function AuthGate({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || isLocked}
               className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
             >
               <ShieldCheck className="w-4 h-4" aria-hidden="true" />
               <span>
-                {submitting
-                  ? setupRequired
-                    ? 'Saving Passcode...'
-                    : 'Unlocking...'
-                  : setupRequired
-                    ? 'Save Passcode & Unlock'
-                    : 'Unlock Workspace'}
+                {isLocked
+                  ? `Locked (${formatRemainingLockout(lockoutRemainingSec)})`
+                  : submitting
+                    ? setupRequired
+                      ? 'Saving Passcode...'
+                      : 'Unlocking...'
+                    : setupRequired
+                      ? 'Save Passcode & Unlock'
+                      : 'Unlock Workspace'}
               </span>
             </button>
           </form>

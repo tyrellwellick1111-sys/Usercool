@@ -70,13 +70,61 @@ function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
 export async function cancelServerUpload(
   authFetch: AuthFetchFn,
   uploadId: string
-): Promise<void> {
+): Promise<{ warning?: string }> {
   try {
-    await authFetch(`/api/uploads/${encodeURIComponent(uploadId)}`, {
+    const res = await authFetch(`/api/uploads/${encodeURIComponent(uploadId)}`, {
       method: 'DELETE',
     });
+    const data = (await res.json().catch(() => ({}))) as {
+      fileDeleteWarning?: string;
+    };
+    return data.fileDeleteWarning ? { warning: data.fileDeleteWarning } : {};
   } catch {
-    // Best-effort server cleanup
+    return {};
+  }
+}
+
+export async function deleteRemoteGeminiFile(
+  authFetch: AuthFetchFn,
+  ref: { geminiFileName?: string; fileUri?: string; name?: string }
+): Promise<{ deleted: boolean; warning?: string }> {
+  if (!ref.geminiFileName && !ref.fileUri) {
+    return { deleted: false };
+  }
+  const label = ref.name?.trim() ? `"${ref.name.trim()}"` : 'the uploaded file';
+  try {
+    const res = await authFetch('/api/uploads/delete-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(ref.geminiFileName ? { geminiFileName: ref.geminiFileName } : {}),
+        ...(ref.fileUri ? { fileUri: ref.fileUri } : {}),
+        ...(ref.name ? { name: ref.name } : {}),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      deleted?: boolean;
+      warning?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        deleted: false,
+        warning:
+          data.warning ||
+          data.error ||
+          `Could not delete ${label} from Gemini Files right now. It will auto-expire within 48 hours.`,
+      };
+    }
+    return {
+      deleted: Boolean(data.deleted),
+      ...(data.warning ? { warning: data.warning } : {}),
+    };
+  } catch {
+    return {
+      deleted: false,
+      warning: `Could not delete ${label} from Gemini Files right now. It will auto-expire within 48 hours.`,
+    };
   }
 }
 

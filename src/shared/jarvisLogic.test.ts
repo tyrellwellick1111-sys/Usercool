@@ -59,7 +59,9 @@ import {
   verifyToolExecution,
 } from './jarvisLogic.ts';
 import {
+  createDailyQuotaTracker,
   createSearchGroundingCooldownController,
+  resolveModelWithQuotaGuard,
   SEARCH_GROUNDING_COOLDOWN_MS,
 } from './quotaGuardUtils.ts';
 import {
@@ -1568,6 +1570,79 @@ test('Google Search grounding detection, clear free-tier message, invented link 
   assert.equal(cooldown.isUnavailable(t0 + 60_000), true);
   assert.equal(cooldown.isUnavailable(t0 + 29 * 60 * 1000 + 59_000), true);
   assert.equal(cooldown.isUnavailable(t0 + 30 * 60 * 1000), false);
+});
+
+test('Lite mode forces gemini-3.5-flash-lite in selection, quota guard, and disables fallback escalation', () => {
+  const architectAgent = {
+    id: 'architect' as const,
+    name: 'Systems Architect',
+    role: 'Architect',
+    description: 'Design',
+    model: 'gemini-4-hydrogen' as const,
+    thinkingLevel: 'HIGH' as const,
+    enableSearchGrounding: true,
+    enableMemoryTools: true,
+    enableTaskTools: true,
+    voiceName: 'Charon' as const,
+    enabled: true,
+    runCount: 0,
+    lastRunAt: null,
+  };
+
+  assert.equal(
+    selectModelForTurn({
+      agent: architectAgent,
+      prompt: 'Design a distributed architecture with attachments',
+      fastPath: false,
+      hasAttachment: true,
+      delegationDepth: 0,
+      allowSearch: true,
+      liteMode: true,
+    }),
+    'gemini-3.5-flash-lite'
+  );
+
+  const guarded = resolveModelWithQuotaGuard({
+    requestedModel: 'gemini-4-hydrogen',
+    guardStatus: { guardActive: false, notice: null },
+    liteMode: true,
+  });
+  assert.equal(guarded.model, 'gemini-3.5-flash-lite');
+  assert.equal(guarded.switched, true);
+
+  assert.equal(
+    resolveModelFallback({
+      currentModel: 'gemini-3.5-flash-lite',
+      attemptedModels: [],
+      errStatus: 429,
+      liteMode: true,
+    }),
+    null
+  );
+});
+
+test('DailyQuotaTracker tracks total calls, calls per model, 429 errors, and resets on IST rollover', () => {
+  const day1 = new Date('2026-12-22T10:00:00.000Z');
+  const day2 = new Date('2026-12-23T10:00:00.000Z');
+  const tracker = createDailyQuotaTracker(day1);
+
+  tracker.recordCall('gemini-3.5-flash-lite', day1);
+  tracker.recordCall('gemini-3.5-flash-lite', day1);
+  tracker.recordCall('gemini-4-hydrogen', day1);
+  tracker.record429(day1);
+
+  const snap1 = tracker.getSnapshot(day1);
+  assert.equal(snap1.totalCalls, 3);
+  assert.equal(snap1.callsByModel['gemini-3.5-flash-lite'], 2);
+  assert.equal(snap1.callsByModel['gemini-4-hydrogen'], 1);
+  assert.equal(snap1.errors429Count, 1);
+  assert.equal(snap1.last429At, day1.toISOString());
+
+  const snap2 = tracker.getSnapshot(day2);
+  assert.equal(snap2.totalCalls, 0);
+  assert.deepEqual(snap2.callsByModel, {});
+  assert.equal(snap2.errors429Count, 0);
+  assert.equal(snap2.last429At, null);
 });
 
 

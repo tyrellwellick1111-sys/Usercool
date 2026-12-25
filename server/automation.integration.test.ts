@@ -8,7 +8,10 @@ import {
 } from '../src/shared/automationUtils.ts';
 import type { AutomationRoutine, WorkspaceState } from '../src/shared/types.ts';
 import { LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE } from '../src/shared/jarvisLogic.ts';
-import { createSearchGroundingCooldownController } from '../src/shared/quotaGuardUtils.ts';
+import {
+  createDailyQuotaTracker,
+  createSearchGroundingCooldownController,
+} from '../src/shared/quotaGuardUtils.ts';
 import {
   AutomationConfirmationError,
   AutomationValidationError,
@@ -313,4 +316,58 @@ test('Automation Engine honours AbortSignal (Stop button) mid-run cleanly', asyn
   assert.equal(result.runLog.steps[1].status, 'stopped');
   assert.equal(result.runLog.steps[2].status, 'stopped');
   assert.equal(result.runLog.steps[3].status, 'stopped');
+});
+
+test('Routine search_web uses gemini-3.5-flash-lite and records quota calls/429s when liteMode is ON', async () => {
+  const ws = makeWorkspace();
+  ws.securitySettings = {
+    ...ws.securitySettings,
+    liteMode: true,
+  };
+  const tracker = createDailyQuotaTracker();
+  const cooldown = createSearchGroundingCooldownController();
+  const seenModels: string[] = [];
+
+  const mockClient: GeminiClientLike = {
+    models: {
+      generateContent: async (params) => {
+        seenModels.push(String(params.model));
+        return {
+          text: 'Summary from lite model',
+          candidates: [],
+        } as unknown as GenerateContentResponse;
+      },
+      generateContentStream: noopStream,
+    },
+  };
+
+  const routine = {
+    id: 'routine-lite-test',
+    title: 'Lite Briefing',
+    description: 'Search with lite model',
+    plainText: 'Search news',
+    voiceTrigger: 'lite briefing',
+    scheduleEnabled: false,
+    scheduleTimeIst: '08:00',
+    steps: [{ id: 's1', kind: 'search_web' as const, label: 'Search weather', params: { query: 'weather' } }],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  await executeAutomationRoutine({
+    routine,
+    workspace: ws,
+    trigger: 'button',
+    confirmedWrites: true,
+    geminiClient: mockClient,
+    geminiConfiguredOverride: true,
+    searchGroundingCooldown: cooldown,
+    quotaTracker: tracker,
+  });
+
+  assert.deepEqual(seenModels, ['gemini-3.5-flash-lite']);
+  const snap = tracker.getSnapshot();
+  assert.equal(snap.totalCalls, 1);
+  assert.equal(snap.callsByModel['gemini-3.5-flash-lite'], 1);
+  assert.equal(snap.errors429Count, 0);
 });

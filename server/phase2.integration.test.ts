@@ -9,7 +9,10 @@ import {
   LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
   SEARCH_GROUNDING_FALLBACK_NOTICE,
 } from '../src/shared/jarvisLogic.ts';
-import { createSearchGroundingCooldownController } from '../src/shared/quotaGuardUtils.ts';
+import {
+  createDailyQuotaTracker,
+  createSearchGroundingCooldownController,
+} from '../src/shared/quotaGuardUtils.ts';
 
 function makeWorkspace(overrides?: Partial<WorkspaceState>): WorkspaceState {
   const now = '2026-12-10T08:00:00.000Z';
@@ -1418,4 +1421,76 @@ test('Search Grounding 429/free-tier fallback remembers failure for 30m, skips r
   assert.equal(cooldown.isUnavailable(t0 + 41 * 60 * 1000), true);
   assert.equal(turn4.replyText.includes(LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE), true);
   assert.equal(turn4.sources.length, 0);
+});
+
+test('runAgentTurn with Lite mode ON uses gemini-3.5-flash-lite only and records calls/429s', async () => {
+  const workspace = makeWorkspace();
+  workspace.securitySettings = {
+    ...workspace.securitySettings,
+    liteMode: true,
+  };
+  const architectAgent = workspace.agents.find((a) => a.id === 'architect')!;
+  const tracker = createDailyQuotaTracker();
+  const seenModels: string[] = [];
+
+  const mockClient: GeminiClientLike = {
+    models: {
+      generateContent: async (params) => {
+        seenModels.push(String(params.model));
+        return makeTextResponse('Lite architecture answer');
+      },
+      generateContentStream: async () => {
+        throw new Error('Unexpected stream');
+      },
+    },
+  };
+
+  const turn = await runAgentTurn({
+    agent: architectAgent,
+    prompt: 'Design a scalable distributed architecture',
+    history: [],
+    workspace,
+    geminiClient: mockClient,
+    quotaTracker: tracker,
+  });
+
+  assert.equal(turn.modelUsed, 'gemini-3.5-flash-lite');
+  assert.deepEqual(seenModels, ['gemini-3.5-flash-lite']);
+  const snap = tracker.getSnapshot();
+  assert.equal(snap.totalCalls, 1);
+  assert.equal(snap.callsByModel['gemini-3.5-flash-lite'], 1);
+  assert.equal(snap.errors429Count, 0);
+
+  // Confirm 429 in Lite mode does NOT escalate to gemini-4-hydrogen and increments 429 counter
+  const seen429Models: string[] = [];
+  const client429: GeminiClientLike = {
+    models: {
+      generateContent: async (params) => {
+        seen429Models.push(String(params.model));
+        const err = new Error('429 RESOURCE_EXHAUSTED') as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      },
+      generateContentStream: async () => {
+        throw new Error('Unexpected stream');
+      },
+    },
+  };
+
+  await assert.rejects(() =>
+    runAgentTurn({
+      agent: architectAgent,
+      prompt: 'Design a scalable distributed architecture',
+      history: [],
+      workspace,
+      geminiClient: client429,
+      quotaTracker: tracker,
+      retryDelayMs: 0,
+    })
+  );
+  assert.deepEqual(seen429Models, ['gemini-3.5-flash-lite']);
+  const snapAfter = tracker.getSnapshot();
+  assert.equal(snapAfter.totalCalls, 2);
+  assert.equal(snapAfter.callsByModel['gemini-3.5-flash-lite'], 2);
+  assert.equal(snapAfter.errors429Count, 1);
 });

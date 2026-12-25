@@ -187,3 +187,140 @@ export function extractBearerToken(authHeader: unknown): string | null {
   );
   return match ? match[1] : null;
 }
+
+export const LOGIN_MAX_FAILED_ATTEMPTS = 5;
+export const LOGIN_LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_LOCKOUT_ENTRIES = 1000;
+
+export interface LoginLockoutStatus {
+  locked: boolean;
+  failedAttempts: number;
+  remainingAttempts: number;
+  retryAfterSec: number;
+  lockedUntil: string | null;
+}
+
+interface LoginLockoutEntry {
+  failedAttempts: number;
+  lockedUntilMs: number | null;
+  lastAttemptMs: number;
+}
+
+export function createLoginLockoutStore(options?: {
+  maxAttempts?: number;
+  lockoutDurationMs?: number;
+  maxEntries?: number;
+}) {
+  const maxAttempts = options?.maxAttempts ?? LOGIN_MAX_FAILED_ATTEMPTS;
+  const lockoutDurationMs = options?.lockoutDurationMs ?? LOGIN_LOCKOUT_DURATION_MS;
+  const maxEntries = options?.maxEntries ?? MAX_LOCKOUT_ENTRIES;
+  const entries = new Map<string, LoginLockoutEntry>();
+
+  const prune = (now: number) => {
+    for (const [key, entry] of entries.entries()) {
+      const lockExpired = entry.lockedUntilMs !== null && now >= entry.lockedUntilMs;
+      const staleFailures =
+        entry.lockedUntilMs === null && now - entry.lastAttemptMs >= lockoutDurationMs;
+      if (lockExpired || staleFailures) {
+        entries.delete(key);
+      }
+    }
+    if (entries.size >= maxEntries) {
+      const excess = entries.size - maxEntries + 1;
+      let removed = 0;
+      for (const key of entries.keys()) {
+        entries.delete(key);
+        removed += 1;
+        if (removed >= excess) break;
+      }
+    }
+  };
+
+  const toStatus = (entry: LoginLockoutEntry | undefined, now: number): LoginLockoutStatus => {
+    if (!entry) {
+      return {
+        locked: false,
+        failedAttempts: 0,
+        remainingAttempts: maxAttempts,
+        retryAfterSec: 0,
+        lockedUntil: null,
+      };
+    }
+    if (entry.lockedUntilMs !== null) {
+      if (now >= entry.lockedUntilMs) {
+        return {
+          locked: false,
+          failedAttempts: 0,
+          remainingAttempts: maxAttempts,
+          retryAfterSec: 0,
+          lockedUntil: null,
+        };
+      }
+      return {
+        locked: true,
+        failedAttempts: entry.failedAttempts,
+        remainingAttempts: 0,
+        retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntilMs - now) / 1000)),
+        lockedUntil: new Date(entry.lockedUntilMs).toISOString(),
+      };
+    }
+    if (now - entry.lastAttemptMs >= lockoutDurationMs) {
+      return {
+        locked: false,
+        failedAttempts: 0,
+        remainingAttempts: maxAttempts,
+        retryAfterSec: 0,
+        lockedUntil: null,
+      };
+    }
+    return {
+      locked: false,
+      failedAttempts: entry.failedAttempts,
+      remainingAttempts: Math.max(0, maxAttempts - entry.failedAttempts),
+      retryAfterSec: 0,
+      lockedUntil: null,
+    };
+  };
+
+  return {
+    getStatus(key: string, now = Date.now()): LoginLockoutStatus {
+      const entry = entries.get(key);
+      const status = toStatus(entry, now);
+      if (entry && status.failedAttempts === 0 && !status.locked) {
+        entries.delete(key);
+      }
+      return status;
+    },
+
+    recordFailure(key: string, now = Date.now()): LoginLockoutStatus {
+      const current = entries.get(key);
+      if (current?.lockedUntilMs !== null && current && now < current.lockedUntilMs) {
+        return toStatus(current, now);
+      }
+      if (entries.size >= maxEntries) {
+        prune(now);
+      }
+      const isExpiredOrStale =
+        !current ||
+        (current.lockedUntilMs !== null && now >= current.lockedUntilMs) ||
+        (current.lockedUntilMs === null && now - current.lastAttemptMs >= lockoutDurationMs);
+      const nextAttempts = isExpiredOrStale ? 1 : current.failedAttempts + 1;
+      const lockedUntilMs = nextAttempts >= maxAttempts ? now + lockoutDurationMs : null;
+      const nextEntry: LoginLockoutEntry = {
+        failedAttempts: nextAttempts,
+        lockedUntilMs,
+        lastAttemptMs: now,
+      };
+      entries.set(key, nextEntry);
+      return toStatus(nextEntry, now);
+    },
+
+    recordSuccess(key: string): void {
+      entries.delete(key);
+    },
+
+    size(): number {
+      return entries.size;
+    },
+  };
+}

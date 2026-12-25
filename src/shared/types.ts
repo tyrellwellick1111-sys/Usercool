@@ -110,6 +110,7 @@ export interface SecuritySettings {
   requireExternalApproval: boolean;
   requireMemoryApproval: boolean;
   allowWebGrounding: boolean;
+  liteMode?: boolean;
 }
 
 export type FreeTierModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
@@ -377,15 +378,25 @@ export interface FreeQuotaGuardStatus {
   lastSwitchedAt: string | null;
 }
 
+export interface ApiQuotaTelemetry {
+  dateIst: string;
+  totalCalls: number;
+  callsByModel: Record<string, number>;
+  errors429Count: number;
+  last429At: string | null;
+}
+
 export interface HealthStatusSnapshot {
   ok: boolean;
   geminiConfigured: boolean;
   authConfigured: boolean;
+  liteMode?: boolean;
   defaultFastModel: FreeTierModelId;
   complexModel: FreeTierModelId;
   lastModelUsed: string;
   fallbackStatus?: FallbackStatusInfo | null;
   quotaGuard?: FreeQuotaGuardStatus;
+  quotaTelemetry?: ApiQuotaTelemetry;
   memoryCount: number;
   remindersCount?: number;
   pendingRemindersCount?: number;

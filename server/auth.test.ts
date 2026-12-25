@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  createLoginLockoutStore,
   extractBearerToken,
   hashPasscode,
   issueSessionToken,
+  LOGIN_LOCKOUT_DURATION_MS,
+  LOGIN_MAX_FAILED_ATTEMPTS,
   revokeSessionToken,
   validatePasscodeStrength,
   verifyEnvPasscode,
@@ -65,4 +68,52 @@ test('issueSessionToken, verifySessionToken, revokeSessionToken, and extractBear
   // Already-expired token is rejected
   const expired = issueSessionToken(-1000);
   assert.equal(verifySessionToken(expired.token), null);
+});
+
+test('createLoginLockoutStore blocks login for 15 minutes after 5 wrong attempts and resets after expiry or success', () => {
+  assert.equal(LOGIN_MAX_FAILED_ATTEMPTS, 5);
+  assert.equal(LOGIN_LOCKOUT_DURATION_MS, 15 * 60 * 1000);
+
+  const store = createLoginLockoutStore();
+  const baseMs = Date.parse('2026-12-25T10:00:00.000Z');
+
+  // Attempts 1 to 4 do not lock yet, counting down remaining attempts
+  for (let i = 1; i <= 4; i++) {
+    const status = store.recordFailure('client-a', baseMs + i * 1000);
+    assert.equal(status.locked, false);
+    assert.equal(status.failedAttempts, i);
+    assert.equal(status.remainingAttempts, 5 - i);
+    assert.equal(status.retryAfterSec, 0);
+  }
+
+  // Successful login resets counter before reaching lockout
+  store.recordSuccess('client-a');
+  assert.equal(store.getStatus('client-a', baseMs + 5000).failedAttempts, 0);
+  assert.equal(store.getStatus('client-a', baseMs + 5000).remainingAttempts, 5);
+
+  // 5 consecutive wrong attempts lock for 15 minutes (900s)
+  let lockStatus = store.getStatus('client-b', baseMs);
+  for (let i = 1; i <= 5; i++) {
+    lockStatus = store.recordFailure('client-b', baseMs);
+  }
+  assert.equal(lockStatus.locked, true);
+  assert.equal(lockStatus.remainingAttempts, 0);
+  assert.equal(lockStatus.retryAfterSec, 900);
+  assert.ok(lockStatus.lockedUntil);
+
+  // During lockout, another attempt does not extend the deadline and remains locked
+  const midLock = store.recordFailure('client-b', baseMs + 5 * 60 * 1000);
+  assert.equal(midLock.locked, true);
+  assert.equal(midLock.retryAfterSec, 600);
+  assert.equal(midLock.lockedUntil, lockStatus.lockedUntil);
+
+  // Other client IPs remain unaffected
+  assert.equal(store.getStatus('client-c', baseMs + 60_000).locked, false);
+
+  // After 15 minutes, lockout lifts cleanly and counter resets
+  const afterExpiry = store.getStatus('client-b', baseMs + LOGIN_LOCKOUT_DURATION_MS);
+  assert.equal(afterExpiry.locked, false);
+  assert.equal(afterExpiry.failedAttempts, 0);
+  assert.equal(afterExpiry.remainingAttempts, 5);
+  assert.equal(store.size(), 0);
 });

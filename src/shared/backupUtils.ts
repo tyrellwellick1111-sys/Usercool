@@ -91,6 +91,7 @@ export function buildFullBackupPayload(
     requireExternalApproval: true,
     requireMemoryApproval: Boolean(workspace.securitySettings?.requireMemoryApproval),
     allowWebGrounding: workspace.securitySettings?.allowWebGrounding !== false,
+    liteMode: Boolean(workspace.securitySettings?.liteMode),
   };
   const safeNudgeSettings = normalizeNudgeSettings(
     workspace.nudgeSettings ?? DEFAULT_NUDGE_SETTINGS
@@ -163,6 +164,7 @@ function normalizeSecuritySettingsForRestore(raw: unknown): SecuritySettings {
     requireMemoryApproval: Boolean(obj.requireMemoryApproval),
     allowWebGrounding:
       typeof obj.allowWebGrounding === 'boolean' ? obj.allowWebGrounding : true,
+    liteMode: Boolean(obj.liteMode),
   };
 }
 
@@ -464,3 +466,57 @@ export function validateAndApplyBackupToWorkspace(params: {
     },
   };
 }
+
+export const WEEKLY_BACKUP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+export const BACKUP_REMINDER_SNOOZE_MS = 24 * 60 * 60 * 1000;
+export const BACKUP_REMINDER_SNOOZED_UNTIL_KEY =
+  'jarvis-backup-reminder-snoozed-until';
+
+export function parseBackupTimestampMs(
+  value: string | number | null | undefined
+): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const asNum = Number(trimmed);
+    return Number.isFinite(asNum) && asNum > 0 ? asNum : null;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function getBackupReminderSnoozeUntil(nowMs: number = Date.now()): number {
+  return nowMs + BACKUP_REMINDER_SNOOZE_MS;
+}
+
+export function shouldShowWeeklyBackupReminder(params: {
+  lastBackupAt: string | null | undefined;
+  snoozedUntilMs: number | null | undefined;
+  nowMs?: number;
+}): boolean {
+  const nowMs = params.nowMs ?? Date.now();
+  const snoozedUntil = parseBackupTimestampMs(params.snoozedUntilMs);
+  if (snoozedUntil !== null && nowMs < snoozedUntil) {
+    return false;
+  }
+  const lastBackupMs = parseBackupTimestampMs(params.lastBackupAt);
+  if (lastBackupMs === null) {
+    return true;
+  }
+  return nowMs - lastBackupMs >= WEEKLY_BACKUP_INTERVAL_MS;
+}
+
+export function getDaysSinceLastBackup(
+  lastBackupAt: string | null | undefined,
+  nowMs: number = Date.now()
+): number | null {
+  const lastBackupMs = parseBackupTimestampMs(lastBackupAt);
+  if (lastBackupMs === null) return null;
+  const diff = Math.max(0, nowMs - lastBackupMs);
+  return Math.floor(diff / (24 * 60 * 60 * 1000));
+}
+

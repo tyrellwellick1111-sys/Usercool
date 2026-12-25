@@ -5,8 +5,10 @@ import { ThinkingLevel } from '@google/genai';
 import {
   detectSensitiveData,
   extractSafeErrorTelemetry,
+  parseGeminiErrorDetails,
   sanitizeText,
 } from '../src/shared/jarvisLogic.ts';
+import { serverQuotaTracker } from '../src/shared/quotaGuardUtils.ts';
 import {
   buildLibraryCitations,
   chunkLibraryText,
@@ -176,6 +178,7 @@ async function generateBatchEmbeddings(
   for (let start = 0; start < texts.length; start += BATCH_SIZE) {
     const batch = texts.slice(start, start + BATCH_SIZE);
     try {
+      serverQuotaTracker.recordCall('gemini-embedding-2');
       const response = await withTimeout(
         geminiClient.models.embedContent({
           model: 'gemini-embedding-2',
@@ -196,6 +199,9 @@ async function generateBatchEmbeddings(
         }
       }
     } catch (err) {
+      if (parseGeminiErrorDetails(err).status === 429) {
+        serverQuotaTracker.record429();
+      }
       console.warn(
         '[Jarvis Library] Embedding batch fell back to keyword index:',
         extractSafeErrorTelemetry(err)
@@ -225,6 +231,7 @@ async function extractPdfTextWithOptionalGeminiFallback(
   }
 
   try {
+    serverQuotaTracker.recordCall('gemini-3.5-flash-lite');
     const res = await withTimeout(
       geminiClient.models.generateContent({
         model: 'gemini-3.5-flash-lite',
@@ -254,6 +261,9 @@ async function extractPdfTextWithOptionalGeminiFallback(
     const geminiText = sanitizeText(res?.text ?? '', MAX_LIBRARY_DOC_CHARS);
     return geminiText.length > localExtracted.length ? geminiText : localExtracted;
   } catch (err) {
+    if (parseGeminiErrorDetails(err).status === 429) {
+      serverQuotaTracker.record429();
+    }
     console.warn(
       '[Jarvis Library] PDF fallback extraction failed:',
       extractSafeErrorTelemetry(err)
@@ -289,35 +299,44 @@ async function extractFileTextViaGeminiFiles(params: {
       ? 'application/pdf'
       : normalizeGeminiMimeType(kind === 'text' ? 'text' : 'text', mimeType);
 
-  const res = await withTimeout(
-    activeClient.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              fileData: {
-                fileUri,
-                mimeType: resolvedMime,
+  serverQuotaTracker.recordCall('gemini-3.5-flash-lite');
+  let res;
+  try {
+    res = await withTimeout(
+      activeClient.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                fileData: {
+                  fileUri,
+                  mimeType: resolvedMime,
+                },
               },
-            },
-            {
-              text:
-                kind === 'pdf'
-                  ? 'Extract all readable text, headings, and tables cleanly from this PDF document (including scanned pages). Preserve section headings as Markdown # headings and keep table rows readable. Do not summarize or omit pages; return plain extracted text only.'
-                  : 'Extract the full text content cleanly verbatim from this document. Preserve headings and structure. Return plain text only.',
-            },
-          ],
+              {
+                text:
+                  kind === 'pdf'
+                    ? 'Extract all readable text, headings, and tables cleanly from this PDF document (including scanned pages). Preserve section headings as Markdown # headings and keep table rows readable. Do not summarize or omit pages; return plain extracted text only.'
+                    : 'Extract the full text content cleanly verbatim from this document. Preserve headings and structure. Return plain text only.',
+              },
+            ],
+          },
+        ],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         },
-      ],
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-      },
-    }),
-    LARGE_GEMINI_TIMEOUT_MS,
-    'Gemini Files Library extraction'
-  );
+      }),
+      LARGE_GEMINI_TIMEOUT_MS,
+      'Gemini Files Library extraction'
+    );
+  } catch (err) {
+    if (parseGeminiErrorDetails(err).status === 429) {
+      serverQuotaTracker.record429();
+    }
+    throw err;
+  }
 
   // Do NOT truncate at 120,000 characters on the Gemini Files API path
   return String(res?.text ?? '').replace(/\0/g, '').trim();
@@ -329,6 +348,7 @@ export type AddLibraryDocumentResult =
       document: LibraryDocument;
       documents: LibraryDocument[];
       stats: LibraryStats;
+      remoteFileDeleteWarning?: string;
     }
   | {
       ok: false;
@@ -336,6 +356,7 @@ export type AddLibraryDocumentResult =
       error: string;
       warning?: boolean;
       sensitiveMatches?: SensitiveDataMatch[];
+      remoteFileDeleteWarning?: string;
     };
 
 export async function addLibraryDocumentToStore(params: {
@@ -343,12 +364,18 @@ export async function addLibraryDocumentToStore(params: {
   allowSensitive?: boolean;
   customPath?: string;
   geminiClient?: GeminiClientLike;
+  deleteGeminiFile?: (ref: {
+    geminiFileName?: string;
+    fileUri?: string;
+    name?: string;
+  }) => Promise<{ deleted: boolean; error?: string }>;
 }): Promise<AddLibraryDocumentResult> {
   const {
     payload,
     allowSensitive = false,
     customPath,
     geminiClient = ai as unknown as GeminiClientLike,
+    deleteGeminiFile,
   } = params;
 
   const validated = validateLibraryAddPayload(payload);
@@ -376,14 +403,39 @@ export async function addLibraryDocumentToStore(params: {
     };
   }
 
-  const { kind, title, fileName, sizeBytes, tags, fileUri, expiresAt, mimeType } =
-    validated.data;
+  const {
+    kind,
+    title,
+    fileName,
+    sizeBytes,
+    tags,
+    fileUri,
+    geminiFileName,
+    expiresAt,
+    mimeType,
+  } = validated.data;
+
+  const cleanupRemoteFile = async (): Promise<string | undefined> => {
+    if (!fileUri || !deleteGeminiFile) return undefined;
+    try {
+      const outcome = await deleteGeminiFile({
+        geminiFileName,
+        fileUri,
+        name: fileName || title,
+      });
+      return outcome.deleted ? undefined : outcome.error;
+    } catch {
+      return `Could not delete "${fileName || title}" from Gemini Files right now. It will auto-expire within 48 hours.`;
+    }
+  };
 
   if (fileUri && isUploadedFileExpired(expiresAt)) {
+    const remoteFileDeleteWarning = await cleanupRemoteFile();
     return {
       ok: false,
       statusCode: 410,
       error: buildExpiredFileNotice(fileName || title),
+      ...(remoteFileDeleteWarning ? { remoteFileDeleteWarning } : {}),
     };
   }
 
@@ -400,10 +452,12 @@ export async function addLibraryDocumentToStore(params: {
       });
     } catch (err) {
       const classified = classifyUploadOrGeminiFileError(err);
+      const remoteFileDeleteWarning = await cleanupRemoteFile();
       return {
         ok: false,
         statusCode: classified.status,
         error: classified.message,
+        ...(remoteFileDeleteWarning ? { remoteFileDeleteWarning } : {}),
       };
     }
   } else {
@@ -417,6 +471,7 @@ export async function addLibraryDocumentToStore(params: {
   }
 
   if (!fullText.trim()) {
+    const remoteFileDeleteWarning = await cleanupRemoteFile();
     return {
       ok: false,
       statusCode: 400,
@@ -424,11 +479,13 @@ export async function addLibraryDocumentToStore(params: {
         kind === 'pdf'
           ? 'Could not extract readable text from this PDF. Check if the PDF contains readable text or scanned pages.'
           : 'Document text cannot be empty.',
+      ...(remoteFileDeleteWarning ? { remoteFileDeleteWarning } : {}),
     };
   }
 
   const sensitive = detectSensitiveData(`${title}\n${fullText}`);
   if (sensitive.hasSensitive && !allowSensitive) {
+    // Keep remote Gemini file briefly so user can click "Confirm & Add Anyway"
     return {
       ok: false,
       statusCode: 422,
@@ -447,10 +504,12 @@ export async function addLibraryDocumentToStore(params: {
   });
 
   if (rawChunks.length === 0) {
+    const remoteFileDeleteWarning = await cleanupRemoteFile();
     return {
       ok: false,
       statusCode: 400,
       error: 'Could not index any text sections from this document.',
+      ...(remoteFileDeleteWarning ? { remoteFileDeleteWarning } : {}),
     };
   }
 
@@ -498,8 +557,15 @@ export async function addLibraryDocumentToStore(params: {
     finalState = structuredClone(latest);
   });
 
+  const remoteFileDeleteWarning = await cleanupRemoteFile();
+
   if (limitError) {
-    return { ok: false, statusCode: 400, error: limitError };
+    return {
+      ok: false,
+      statusCode: 400,
+      error: limitError,
+      ...(remoteFileDeleteWarning ? { remoteFileDeleteWarning } : {}),
+    };
   }
 
   return {
@@ -507,6 +573,7 @@ export async function addLibraryDocumentToStore(params: {
     document: newDoc,
     documents: finalState.documents,
     stats: computeLibraryStats(finalState),
+    ...(remoteFileDeleteWarning ? { remoteFileDeleteWarning } : {}),
   };
 }
 
@@ -598,6 +665,7 @@ export async function searchLibraryHybrid(params: {
   let queryEmbedding: number[] | undefined;
   if (canEmbedQuery && geminiClient.models.embedContent) {
     try {
+      serverQuotaTracker.recordCall('gemini-embedding-2');
       const res = await withTimeout(
         geminiClient.models.embedContent({
           model: 'gemini-embedding-2',
@@ -615,6 +683,9 @@ export async function searchLibraryHybrid(params: {
         queryEmbedding = values;
       }
     } catch (err) {
+      if (parseGeminiErrorDetails(err).status === 429) {
+        serverQuotaTracker.record429();
+      }
       console.warn(
         '[Jarvis Library] Query embedding skipped; using keyword search:',
         extractSafeErrorTelemetry(err)

@@ -40,7 +40,10 @@ import type {
   StudyPack,
 } from '../shared/types';
 import { releaseLocalAttachment } from '../utils/attachmentStore';
-import type { AuthFetchFn } from '../utils/chunkedUploader';
+import {
+  type AuthFetchFn,
+  deleteRemoteGeminiFile,
+} from '../utils/chunkedUploader';
 import type { AddLibraryDocResponse } from './LibraryView';
 import { UploadProgressCard } from './UploadProgressCard';
 
@@ -51,6 +54,7 @@ export interface GenerateStudyPackApiResponse {
   warning?: boolean;
   sensitiveMatches?: SensitiveDataMatch[];
   error?: string;
+  remoteFileDeleteWarning?: string;
 }
 
 interface StudyViewProps {
@@ -154,14 +158,25 @@ export function StudyView({
     },
   });
 
+  const cleanupRemoteStudyFile = (att: FileAttachment | null | undefined) => {
+    if (!att || (!att.fileUri && !att.geminiFileName)) return;
+    void deleteRemoteGeminiFile(authFetch, {
+      geminiFileName: att.geminiFileName,
+      fileUri: att.fileUri,
+      name: att.name,
+    }).then((del) => {
+      if (del.warning) setError(del.warning);
+    });
+  };
+
   const handleFileSelected = (file: File | undefined) => {
     if (!file) return;
     setError(null);
-    if (!isUploading) {
-      setAttachedFile((prev) => {
-        if (prev?.uploadId) releaseLocalAttachment(prev.uploadId);
-        return null;
-      });
+    if (!isUploading && attachedFile) {
+      const prev = attachedFile;
+      if (prev.uploadId) releaseLocalAttachment(prev.uploadId);
+      setAttachedFile(null);
+      cleanupRemoteStudyFile(prev);
     }
     selectFile(file);
   };
@@ -192,6 +207,21 @@ export function StudyView({
     }
 
     setPendingSensitive(null);
+    if (payload.fileAttachment?.fileUri || payload.fileAttachment?.geminiFileName) {
+      // Server already deleted the remote Gemini file once the study pack was built
+      if (payload.fileAttachment.uploadId) {
+        releaseLocalAttachment(payload.fileAttachment.uploadId);
+      }
+      setAttachedFile((prev) =>
+        prev?.fileUri === payload.fileAttachment?.fileUri &&
+        prev?.geminiFileName === payload.fileAttachment?.geminiFileName
+          ? null
+          : prev
+      );
+    }
+    if (res.remoteFileDeleteWarning) {
+      setError(res.remoteFileDeleteWarning);
+    }
     onSetStudyPack(res.studyPack);
     setQuizAnswers({});
     setCardIndex(0);
@@ -398,12 +428,12 @@ export function StudyView({
               <button
                 type="button"
                 aria-label="Remove attached study file"
-                onClick={() =>
-                  setAttachedFile((prev) => {
-                    if (prev?.uploadId) releaseLocalAttachment(prev.uploadId);
-                    return null;
-                  })
-                }
+                onClick={() => {
+                  const prev = attachedFile;
+                  setAttachedFile(null);
+                  if (prev?.uploadId) releaseLocalAttachment(prev.uploadId);
+                  cleanupRemoteStudyFile(prev);
+                }}
                 className="p-0.5 hover:text-red-500"
               >
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
@@ -447,7 +477,22 @@ export function StudyView({
               </button>
               <button
                 type="button"
-                onClick={() => setPendingSensitive(null)}
+                onClick={() => {
+                  const cancelledFile = pendingSensitive.fileAttachment;
+                  setPendingSensitive(null);
+                  if (cancelledFile) {
+                    if (cancelledFile.uploadId) {
+                      releaseLocalAttachment(cancelledFile.uploadId);
+                    }
+                    setAttachedFile((prev) =>
+                      prev?.fileUri === cancelledFile.fileUri &&
+                      prev?.geminiFileName === cancelledFile.geminiFileName
+                        ? null
+                        : prev
+                    );
+                    cleanupRemoteStudyFile(cancelledFile);
+                  }
+                }}
                 className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium"
               >
                 Cancel

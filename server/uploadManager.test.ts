@@ -7,6 +7,8 @@ import path from 'node:path';
 import type { GenerateContentResponse } from '@google/genai';
 import {
   ABANDONED_UPLOAD_TTL_MS,
+  collectUniqueGeminiFileRefs,
+  extractGeminiFileName,
   MAX_PDF_ATTACHMENT_BYTES,
   UPLOAD_CHUNK_BYTES,
 } from '../src/shared/uploadUtils.ts';
@@ -512,5 +514,286 @@ test('Files API path avoids 120k truncation, reports 48h expiry, and respects Pr
     assert.equal(privateRes.addedMemories.length, 0);
     assert.equal(privateRes.addedNotes.length, 0);
     assert.equal(privateRes.addedTasks.length, 0);
+  });
+});
+
+test('privacy cleanup: extractGeminiFileName and collectUniqueGeminiFileRefs validate and deduplicate refs', () => {
+  assert.equal(
+    extractGeminiFileName({
+      geminiFileName: 'files/abc123',
+      fileUri: 'https://generativelanguage.googleapis.com/v1beta/files/other',
+    }),
+    'files/abc123'
+  );
+  assert.equal(
+    extractGeminiFileName({
+      fileUri: 'https://generativelanguage.googleapis.com/v1beta/files/xyz_99.pdf?alt=media',
+    }),
+    'files/xyz_99.pdf'
+  );
+  assert.equal(extractGeminiFileName({ geminiFileName: '../secret' }), null);
+  assert.equal(extractGeminiFileName({ fileUri: 'https://evil.example/not-files/1' }), null);
+
+  const refs = collectUniqueGeminiFileRefs([
+    {
+      uploadedFileRef: {
+        name: 'report.pdf',
+        mimeType: 'application/pdf',
+        kind: 'pdf',
+        sizeBytes: 1024,
+        fileUri: 'https://generativelanguage.googleapis.com/v1beta/files/rep1',
+        geminiFileName: 'files/rep1',
+        uploadedAt: '2026-12-22T00:00:00.000Z',
+        expiresAt: '2026-12-24T00:00:00.000Z',
+      },
+    },
+    {
+      uploadedFileRef: {
+        name: 'report.pdf',
+        mimeType: 'application/pdf',
+        kind: 'pdf',
+        sizeBytes: 1024,
+        fileUri: 'https://generativelanguage.googleapis.com/v1beta/files/rep1',
+        geminiFileName: 'files/rep1',
+        uploadedAt: '2026-12-22T00:00:00.000Z',
+        expiresAt: '2026-12-24T00:00:00.000Z',
+      },
+    },
+  ]);
+  assert.equal(refs.length, 1);
+  assert.equal(refs[0].geminiFileName, 'files/rep1');
+});
+
+test('privacy cleanup: deleteGeminiFile handles success, 404 already-gone, failures, cancel, and abandoned vs active sessions', async () => {
+  await withTempDir(async (tmpDir) => {
+    const deletedNames: string[] = [];
+    let shouldFail = false;
+    let shouldReturn404 = false;
+    let clockMs = Date.parse('2026-12-22T00:00:00.000Z');
+
+    const mockFilesClient: GeminiFilesClientLike = {
+      files: {
+        upload: async () => ({
+          name: 'files/abandoned-pdf',
+          uri: 'https://generativelanguage.googleapis.com/v1beta/files/abandoned-pdf',
+          mimeType: 'application/pdf',
+          state: 'PROCESSING',
+        }),
+        get: async ({ name }) => ({
+          name,
+          uri: `https://generativelanguage.googleapis.com/v1beta/${name}`,
+          mimeType: 'application/pdf',
+          state: 'PROCESSING',
+        }),
+        delete: async ({ name }) => {
+          if (shouldReturn404) {
+            const err = new Error('NOT_FOUND: file expired') as Error & { status?: number };
+            err.status = 404;
+            throw err;
+          }
+          if (shouldFail) {
+            throw new Error('Upstream 500 error');
+          }
+          deletedNames.push(name);
+          return {};
+        },
+      },
+    };
+
+    const manager = new ChunkedUploadManager({
+      tempDir: tmpDir,
+      filesClient: mockFilesClient,
+      geminiConfigured: () => true,
+      now: () => clockMs,
+      pollIntervalMs: 1,
+      maxPollAttempts: 1,
+    });
+
+    // Success delete
+    const okDel = await manager.deleteGeminiFile({
+      geminiFileName: 'files/doc-1',
+      name: 'notes.pdf',
+    });
+    assert.equal(okDel.deleted, true);
+    assert.deepEqual(deletedNames, ['files/doc-1']);
+
+    // 404 already gone is treated cleanly without error
+    shouldReturn404 = true;
+    const goneDel = await manager.deleteGeminiFile({
+      geminiFileName: 'files/doc-expired',
+      name: 'old.pdf',
+    });
+    assert.equal(goneDel.deleted, true);
+    assert.equal(goneDel.alreadyGone, true);
+    assert.equal(goneDel.error, undefined);
+    shouldReturn404 = false;
+
+    // Failure does NOT throw and returns a clear user-facing message
+    shouldFail = true;
+    const failDel = await manager.deleteGeminiFile({
+      geminiFileName: 'files/doc-fail',
+      name: 'budget.pdf',
+    });
+    assert.equal(failDel.deleted, false);
+    assert.equal(failDel.error?.includes('Could not delete "budget.pdf"'), true);
+    assert.equal(failDel.error?.includes('48 hours'), true);
+
+    // Batch deletion deduplicates and returns warnings without throwing
+    const batch = await manager.deleteGeminiFiles([
+      { geminiFileName: 'files/doc-fail', name: 'budget.pdf' },
+      { geminiFileName: 'files/doc-fail', name: 'budget.pdf' },
+    ]);
+    assert.equal(batch.deletedCount, 0);
+    assert.equal(batch.warnings.length, 1);
+    shouldFail = false;
+
+    // Abandoned processing session deletes remote Gemini file on cleanup
+    const init = await manager.initUpload({
+      userKey: 'user-privacy',
+      name: 'abandoned.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+    });
+    await manager.appendChunk({
+      userKey: 'user-privacy',
+      uploadId: init.uploadId,
+      offset: 0,
+      data: Buffer.from('%PDF-1.7\nabandoned\n'),
+    });
+    await assert.rejects(
+      () => manager.completeUpload('user-privacy', init.uploadId),
+      /still processing/i
+    );
+    clockMs += ABANDONED_UPLOAD_TTL_MS + 1000;
+    await manager.cleanupAbandonedUploads();
+    assert.equal(deletedNames.includes('files/abandoned-pdf'), true);
+  });
+});
+
+test('privacy cleanup: Library indexing and Study Pack generation delete Gemini files after use and keep on 422 warning', async () => {
+  await withTempDir(async (tmpDir) => {
+    const libraryPath = path.join(tmpDir, 'jarvis-library.json');
+    resetLibraryStoreCache(libraryPath);
+
+    const mockLibraryGemini: GeminiClientLike = {
+      models: {
+        generateContent: async () =>
+          ({
+            text: '# Privacy Notes\nThis document describes safe document handling and clean architecture.',
+          }) as GenerateContentResponse,
+        generateContentStream: async () =>
+          (async function* () {
+            yield { text: 'ok' } as GenerateContentResponse;
+          })(),
+      },
+    };
+
+    const deletedLibFiles: string[] = [];
+    // 1. Normal Library indexing deletes remote file immediately when done
+    const libOk = await addLibraryDocumentToStore({
+      customPath: libraryPath,
+      geminiClient: mockLibraryGemini,
+      payload: {
+        kind: 'pdf',
+        title: 'Clean Guide',
+        fileName: 'guide.pdf',
+        fileUri: 'https://generativelanguage.googleapis.com/v1beta/files/lib-ok-1',
+        geminiFileName: 'files/lib-ok-1',
+        sizeBytes: 1024,
+        expiresAt: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+      },
+      deleteGeminiFile: async (ref) => {
+        if (ref.geminiFileName) deletedLibFiles.push(ref.geminiFileName);
+        return { deleted: true };
+      },
+    });
+    assert.equal(libOk.ok, true);
+    assert.deepEqual(deletedLibFiles, ['files/lib-ok-1']);
+
+    // 2. Sensitive-data warning (422) preserves remote file so user can confirm retry
+    const sensitiveGemini: GeminiClientLike = {
+      models: {
+        generateContent: async () =>
+          ({
+            text: 'My password is SuperSecretPassword123!',
+          }) as GenerateContentResponse,
+        generateContentStream: async () =>
+          (async function* () {
+            yield { text: 'ok' } as GenerateContentResponse;
+          })(),
+      },
+    };
+    const libWarn = await addLibraryDocumentToStore({
+      customPath: libraryPath,
+      geminiClient: sensitiveGemini,
+      payload: {
+        kind: 'pdf',
+        title: 'Sensitive Doc',
+        fileName: 'secret.pdf',
+        fileUri: 'https://generativelanguage.googleapis.com/v1beta/files/lib-sens-1',
+        geminiFileName: 'files/lib-sens-1',
+        sizeBytes: 1024,
+        expiresAt: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+      },
+      deleteGeminiFile: async (ref) => {
+        if (ref.geminiFileName) deletedLibFiles.push(ref.geminiFileName);
+        return { deleted: true };
+      },
+    });
+    assert.equal(libWarn.ok, false);
+    assert.equal(libWarn.statusCode, 422);
+    assert.deepEqual(deletedLibFiles, ['files/lib-ok-1']);
+
+    // 3. Delete failure in Study Pack surfaces remoteFileDeleteWarning without crashing
+    const studyGemini: GeminiClientLike = {
+      models: {
+        generateContent: async () =>
+          ({
+            text: JSON.stringify({
+              title: 'Cell Biology',
+              summary: 'Cells are the basic unit of life.',
+              keyPoints: ['Point 1', 'Point 2', 'Point 3', 'Point 4'],
+              quiz: Array.from({ length: 10 }, (_, idx) => ({
+                question: `Question number ${idx + 1} about cells?`,
+                options: ['Option A', 'Option B', 'Option C', 'Option D'],
+                correctIndex: 0,
+                explanation: `Explanation ${idx + 1}.`,
+              })),
+              flashcards: Array.from({ length: 8 }, (_, idx) => ({
+                front: `Term ${idx + 1}`,
+                back: `Definition ${idx + 1}`,
+              })),
+            }),
+          }) as GenerateContentResponse,
+        generateContentStream: async () =>
+          (async function* () {
+            yield { text: 'ok' } as GenerateContentResponse;
+          })(),
+      },
+    };
+    const studyRes = await generateStudyPack({
+      topic: 'Cells',
+      geminiClient: studyGemini,
+      fileAttachment: {
+        name: 'cells.pdf',
+        mimeType: 'application/pdf',
+        kind: 'pdf',
+        sizeBytes: 2048,
+        fileUri: 'https://generativelanguage.googleapis.com/v1beta/files/study-fail-1',
+        geminiFileName: 'files/study-fail-1',
+        expiresAt: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+      },
+      deleteGeminiFile: async () => ({
+        deleted: false,
+        error: 'Could not delete "cells.pdf" from Gemini Files right now. It will auto-expire within 48 hours.',
+      }),
+    });
+    assert.equal(studyRes.ok, true);
+    if (studyRes.ok) {
+      assert.equal(
+        studyRes.remoteFileDeleteWarning?.includes('Could not delete "cells.pdf"'),
+        true
+      );
+    }
   });
 });

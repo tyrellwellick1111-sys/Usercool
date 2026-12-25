@@ -175,6 +175,7 @@ function createInitialWorkspaceState(): WorkspaceState {
     requireExternalApproval: true,
     requireMemoryApproval: false,
     allowWebGrounding: true,
+    liteMode: false,
   };
 
   return {
@@ -408,6 +409,7 @@ export async function readWorkspace(): Promise<WorkspaceState> {
             ...defaults.securitySettings,
             ...parsed.securitySettings,
             requireExternalApproval: true,
+            liteMode: Boolean(parsed.securitySettings.liteMode),
           }
         : defaults.securitySettings,
       nudgeSettings: normalizeNudgeSettings(parsed.nudgeSettings),

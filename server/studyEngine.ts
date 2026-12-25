@@ -35,6 +35,10 @@ import {
   LARGE_GEMINI_TIMEOUT_MS,
   withGeminiRetry,
 } from './geminiClient.ts';
+import {
+  type DailyQuotaTracker,
+  serverQuotaTracker,
+} from '../src/shared/quotaGuardUtils.ts';
 import { createId } from './memoryStore.ts';
 import { extractTextFromPdfBuffer } from './pdfExtractor.ts';
 
@@ -44,6 +48,7 @@ export type GenerateStudyPackResult =
       studyPack: StudyPack;
       fallbackUsed: boolean;
       fallbackReason?: string;
+      remoteFileDeleteWarning?: string;
     }
   | {
       ok: false;
@@ -161,9 +166,18 @@ export async function generateStudyPack(params: {
   allowSensitive?: boolean;
   geminiClient?: GeminiClientLike;
   retryDelayMs?: number;
+  liteMode?: boolean;
+  quotaTracker?: DailyQuotaTracker;
+  deleteGeminiFile?: (ref: {
+    geminiFileName?: string;
+    fileUri?: string;
+    name?: string;
+  }) => Promise<{ deleted: boolean; error?: string }>;
 }): Promise<GenerateStudyPackResult> {
   const geminiClient =
     params.geminiClient ?? (ai as unknown as GeminiClientLike);
+  const liteMode = Boolean(params.liteMode);
+  const quotaTracker = params.quotaTracker ?? serverQuotaTracker;
   const topic = sanitizeText(params.topic, 300);
 
   let attachment: FileAttachment | undefined;
@@ -291,7 +305,7 @@ export async function generateStudyPack(params: {
     ? LARGE_GEMINI_TIMEOUT_MS
     : DEFAULT_GEMINI_TIMEOUT_MS;
 
-  let activeModel = 'gemini-4-hydrogen';
+  let activeModel = liteMode ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
   const attemptedModels: string[] = [];
   let fallbackUsed = false;
   let fallbackReason: string | undefined;
@@ -304,8 +318,9 @@ export async function generateStudyPack(params: {
           ? ThinkingLevel.MINIMAL
           : ThinkingLevel.LOW;
       response = await withGeminiRetry(
-        () =>
-          activeClient.models.generateContent({
+        () => {
+          quotaTracker.recordCall(activeModel);
+          return activeClient.models.generateContent({
             model: activeModel,
             contents: [{ role: 'user', parts: requestParts }],
             config: {
@@ -315,7 +330,8 @@ export async function generateStudyPack(params: {
               responseMimeType: 'application/json',
               responseSchema: buildStudyResponseSchema(),
             },
-          }),
+          });
+        },
         1,
         requestTimeoutMs
       );
@@ -335,10 +351,14 @@ export async function generateStudyPack(params: {
       }
 
       const parsedErr = parseGeminiErrorDetails(err);
+      if (parsedErr.status === 429) {
+        quotaTracker.record429();
+      }
       const fallback = resolveModelFallback({
         currentModel: activeModel,
         attemptedModels,
         errStatus: parsedErr.status,
+        liteMode,
       });
       if (!fallback) {
         return {
@@ -377,8 +397,9 @@ export async function generateStudyPack(params: {
           ? ThinkingLevel.MINIMAL
           : ThinkingLevel.LOW;
       const topUpResponse = await withGeminiRetry(
-        () =>
-          activeClient.models.generateContent({
+        () => {
+          quotaTracker.recordCall(activeModel);
+          return activeClient.models.generateContent({
             model: activeModel,
             contents: [
               {
@@ -400,7 +421,8 @@ export async function generateStudyPack(params: {
               responseMimeType: 'application/json',
               responseSchema: buildTopUpQuizSchema(),
             },
-          }),
+          });
+        },
         1,
         requestTimeoutMs
       );
@@ -409,7 +431,10 @@ export async function generateStudyPack(params: {
         quizList = normalizeStudyQuizQuestions([...quizList, ...extraRaw]);
         rawObj.quiz = quizList;
       }
-    } catch {
+    } catch (topUpErr) {
+      if (parseGeminiErrorDetails(topUpErr).status === 429) {
+        quotaTracker.record429();
+      }
       // Fall through cleanly to normalizer error check without faking questions
     }
   } else {
@@ -433,10 +458,27 @@ export async function generateStudyPack(params: {
     };
   }
 
+  let remoteFileDeleteWarning: string | undefined;
+  if (attachment?.fileUri && params.deleteGeminiFile) {
+    try {
+      const outcome = await params.deleteGeminiFile({
+        geminiFileName: attachment.geminiFileName,
+        fileUri: attachment.fileUri,
+        name: attachment.name,
+      });
+      if (!outcome.deleted && outcome.error) {
+        remoteFileDeleteWarning = outcome.error;
+      }
+    } catch {
+      remoteFileDeleteWarning = `Could not delete "${attachment.name}" from Gemini Files right now. It will auto-expire within 48 hours.`;
+    }
+  }
+
   return {
     ok: true,
     studyPack: normalized.studyPack,
     fallbackUsed,
     ...(fallbackReason ? { fallbackReason } : {}),
+    ...(remoteFileDeleteWarning ? { remoteFileDeleteWarning } : {}),
   };
 }

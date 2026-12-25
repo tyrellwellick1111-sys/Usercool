@@ -253,7 +253,7 @@ export function HealthView({
             </p>
           </div>
 
-          {/* Quota Guard Status */}
+          {/* Quota Meter (Today's API calls, calls per model, 429 errors) */}
           <div
             data-testid="health-quota-guard-card"
             className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121822] space-y-3"
@@ -261,23 +261,112 @@ export function HealthView({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
                 <Shield className="w-4 h-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                <span>Free-Quota Guard</span>
+                <span>Quota Meter</span>
               </div>
               <span
                 data-testid="health-quota-guard-badge"
                 className={`text-xs font-mono ${
                   snapshot?.quotaGuard?.guardActive
                     ? 'text-amber-600 dark:text-amber-400'
-                    : 'text-emerald-600 dark:text-emerald-400'
+                    : snapshot?.liteMode
+                      ? 'text-blue-600 dark:text-blue-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
                 }`}
               >
-                {snapshot?.quotaGuard?.guardActive ? 'Guard Active' : 'Normal'}
+                {snapshot?.quotaGuard?.guardActive
+                  ? 'Guard Active'
+                  : snapshot?.liteMode
+                    ? 'Lite Mode'
+                    : 'Normal'}
               </span>
             </div>
-            <div className="font-display text-xl font-semibold text-slate-900 dark:text-white">
-              {snapshot?.quotaGuard?.dailyRequestsUsed ?? 0} /{' '}
-              {snapshot?.quotaGuard?.dailyRequestsLimit ?? 1500} requests used today
-            </div>
+
+            {(() => {
+              const telemetry = snapshot?.quotaTelemetry;
+              const usedCalls =
+                telemetry?.totalCalls ?? snapshot?.quotaGuard?.dailyRequestsUsed ?? 0;
+              const limitCalls = snapshot?.quotaGuard?.dailyRequestsLimit ?? 1500;
+              const pct = Math.min(100, Math.round((usedCalls / Math.max(1, limitCalls)) * 100));
+              const modelEntries = Object.entries(telemetry?.callsByModel ?? {}).sort(
+                (a, b) => b[1] - a[1]
+              );
+              const errors429 = telemetry?.errors429Count ?? 0;
+              return (
+                <div data-testid="health-quota-meter" className="space-y-3">
+                  <div className="space-y-1.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span
+                        data-testid="health-quota-total-calls"
+                        className="font-display text-xl font-semibold tabular-nums text-slate-900 dark:text-white"
+                      >
+                        {usedCalls} / {limitCalls} calls today
+                      </span>
+                      <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {pct}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          pct >= 80
+                            ? 'bg-amber-500'
+                            : pct >= 50
+                              ? 'bg-blue-500'
+                              : 'bg-emerald-500'
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 text-xs">
+                    <div className="font-medium text-slate-700 dark:text-slate-300">
+                      Calls per model
+                    </div>
+                    {modelEntries.length === 0 ? (
+                      <div
+                        data-testid="health-quota-models"
+                        className="text-slate-500 dark:text-slate-400 font-mono"
+                      >
+                        No API calls recorded today.
+                      </div>
+                    ) : (
+                      <div
+                        data-testid="health-quota-models"
+                        className="space-y-1 font-mono tabular-nums"
+                      >
+                        {modelEntries.map(([modelName, count]) => (
+                          <div
+                            key={modelName}
+                            className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300"
+                          >
+                            <span className="truncate">{modelName}</span>
+                            <span className="font-semibold text-slate-900 dark:text-white shrink-0">
+                              {count}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200 dark:border-slate-800 text-xs">
+                    <span className="text-slate-600 dark:text-slate-400">429 errors today</span>
+                    <span
+                      data-testid="health-quota-429-count"
+                      className={`font-mono font-semibold tabular-nums ${
+                        errors429 > 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {errors429}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+
             <p
               data-testid="health-quota-guard-notice"
               className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed"

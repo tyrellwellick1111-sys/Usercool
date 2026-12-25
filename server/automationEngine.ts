@@ -16,6 +16,8 @@ import {
   validateTaskPayload,
 } from '../src/shared/jarvisLogic.ts';
 import {
+  type DailyQuotaTracker,
+  serverQuotaTracker,
   serverSearchGroundingCooldown,
   type SearchGroundingCooldownController,
 } from '../src/shared/quotaGuardUtils.ts';
@@ -90,6 +92,7 @@ export async function executeAutomationRoutine(params: {
   now?: Date;
   nowMs?: number;
   searchGroundingCooldown?: SearchGroundingCooldownController;
+  quotaTracker?: DailyQuotaTracker;
 }): Promise<AutomationExecutionResult> {
   const {
     routine,
@@ -105,6 +108,7 @@ export async function executeAutomationRoutine(params: {
     now = new Date(),
     nowMs,
     searchGroundingCooldown = serverSearchGroundingCooldown,
+    quotaTracker = serverQuotaTracker,
   } = params;
 
   const stepCheck = validateAutomationSteps(routine.steps);
@@ -338,9 +342,13 @@ export async function executeAutomationRoutine(params: {
       }
 
       try {
+        const searchModel = workspace.securitySettings?.liteMode
+          ? 'gemini-3.5-flash-lite'
+          : 'gemini-4-hydrogen';
+        quotaTracker.recordCall(searchModel);
         const searchPromise = withTimeout(
           geminiClient.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: searchModel,
             contents: [
               {
                 role: 'user',
@@ -447,6 +455,9 @@ export async function executeAutomationRoutine(params: {
           continue;
         }
         const parsedErr = parseGeminiErrorDetails(err);
+        if (parsedErr.status === 429) {
+          quotaTracker.record429();
+        }
         if (
           isSearchGroundingQuotaError(err, { searchToolAttached: true }) ||
           parsedErr.status === 429

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GenerateContentResponse } from '@google/genai';
+import { createDailyQuotaTracker } from '../src/shared/quotaGuardUtils.ts';
 import { STUDY_QUIZ_COUNT } from '../src/shared/studyUtils.ts';
 import type { GeminiClientLike } from './geminiClient.ts';
 import { generateStudyPack } from './studyEngine.ts';
@@ -234,4 +235,36 @@ test('generateStudyPack blocks sensitive inputs with 422 confirmation and reject
     assert.equal(sensitiveRes.statusCode, 422);
     assert.equal(sensitiveRes.warning, true);
   }
+});
+
+test('generateStudyPack uses gemini-3.5-flash-lite only and records calls/429s when liteMode is ON', async () => {
+  const seenModels: string[] = [];
+  const tracker = createDailyQuotaTracker();
+  const failingLiteClient: GeminiClientLike = {
+    models: {
+      generateContent: async (params) => {
+        seenModels.push(String(params.model));
+        const err = new Error('429 RESOURCE_EXHAUSTED') as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      },
+      generateContentStream: async () => {
+        throw new Error('Not streaming');
+      },
+    },
+  };
+
+  const res = await generateStudyPack({
+    topic: 'Dynamic Programming Basics',
+    liteMode: true,
+    quotaTracker: tracker,
+    geminiClient: failingLiteClient,
+  });
+
+  assert.equal(res.ok, false);
+  assert.deepEqual(seenModels, ['gemini-3.5-flash-lite']);
+  const snap = tracker.getSnapshot();
+  assert.equal(snap.totalCalls, 1);
+  assert.equal(snap.callsByModel['gemini-3.5-flash-lite'], 1);
+  assert.equal(snap.errors429Count, 1);
 });

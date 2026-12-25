@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentsView } from './components/AgentsView';
 import { AuthGate } from './components/AuthGate';
+import { BackupReminderBanner } from './components/BackupReminderBanner';
 import type { ChatComposerHandle } from './components/ChatComposer';
 import { CommandView, type StreamingProgress } from './components/CommandView';
 import { FocusView } from './components/FocusView';
@@ -59,7 +60,13 @@ import {
   evaluateDueNudge,
   NUDGE_CATALOG,
 } from './shared/proactiveUtils';
-import type { RestoreBackupResult } from './shared/backupUtils';
+import {
+  BACKUP_REMINDER_SNOOZED_UNTIL_KEY,
+  getBackupReminderSnoozeUntil,
+  parseBackupTimestampMs,
+  shouldShowWeeklyBackupReminder,
+  type RestoreBackupResult,
+} from './shared/backupUtils';
 import {
   createReminderAlertLoopState,
   evaluateReminderAlertTick,
@@ -117,6 +124,7 @@ import {
   hydrateInlineContentFromUploadId,
   releaseLocalAttachment,
 } from './utils/attachmentStore';
+import { deleteRemoteGeminiFile } from './utils/chunkedUploader';
 import {
   playReminderChime,
   showBrowserReminderNotification,
@@ -135,11 +143,13 @@ export default function App() {
     authenticated: boolean;
     setupRequired: boolean;
     source: 'env' | 'claimed' | 'none';
+    lockoutRetryAfterSec: number;
   }>({
     checked: false,
     authenticated: false,
     setupRequired: false,
     source: 'none',
+    lockoutRetryAfterSec: 0,
   });
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('command');
@@ -151,6 +161,8 @@ export default function App() {
   const composerRef = useRef<ChatComposerHandle | null>(null);
   const [pendingComposerDraft, setPendingComposerDraft] = useState<string | null>(null);
   const [fileAttachment, setFileAttachment] = useState<FileAttachment | null>(null);
+  const fileAttachmentRef = useRef(fileAttachment);
+  fileAttachmentRef.current = fileAttachment;
   const [isSending, setIsSending] = useState(false);
   const [streamingState, setStreamingState] = useState<StreamingProgress | null>(null);
   const [isConsolidating, setIsConsolidating] = useState(false);
@@ -240,6 +252,27 @@ export default function App() {
   focusStateRef.current = focusState;
   const [focusAlertCaption, setFocusAlertCaption] = useState<string | null>(null);
   const [studyPack, setStudyPack] = useState<StudyPack | null>(null);
+  const [backupReminderSnoozedUntilMs, setBackupReminderSnoozedUntilMs] =
+    useState<number | null>(() => {
+      if (typeof window === 'undefined') return null;
+      try {
+        return parseBackupTimestampMs(
+          localStorage.getItem(BACKUP_REMINDER_SNOOZED_UNTIL_KEY)
+        );
+      } catch {
+        return null;
+      }
+    });
+  const [backupReminderNowMs, setBackupReminderNowMs] = useState(() =>
+    Date.now()
+  );
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setBackupReminderNowMs(Date.now());
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const recordClientError = useCallback((message: string, context: string) => {
     setClientLastError({
@@ -286,12 +319,17 @@ export default function App() {
         authenticated: boolean;
         setupRequired: boolean;
         source: 'env' | 'claimed' | 'none';
+        retryAfterSec?: number;
       };
       setAuthState({
         checked: true,
         authenticated: Boolean(data.authenticated && authTokenRef.current),
         setupRequired: Boolean(data.setupRequired),
         source: data.source ?? 'none',
+        lockoutRetryAfterSec:
+          typeof data.retryAfterSec === 'number' && data.retryAfterSec > 0
+            ? Math.ceil(data.retryAfterSec)
+            : 0,
       });
       return data;
     } catch (err) {
@@ -821,6 +859,10 @@ export default function App() {
             const nextWorkspace = payload.workspace as WorkspaceState | undefined;
             const msg = payload.message as ChatMessage | undefined;
             const serverTiming = payload.timing as TurnTimingMetrics | undefined;
+            const fileDeleteWarning =
+              typeof payload.fileDeleteWarning === 'string'
+                ? payload.fileDeleteWarning
+                : undefined;
 
             if (isPrivateTurn) {
               if (msg) {
@@ -828,6 +870,9 @@ export default function App() {
               }
             } else if (nextWorkspace) {
               setWorkspace(nextWorkspace);
+            }
+            if (fileDeleteWarning) {
+              setChatError(fileDeleteWarning);
             }
 
             if (streamingSpeechActive) {
@@ -993,6 +1038,7 @@ export default function App() {
       authenticated: false,
       setupRequired: false,
       source: prev.source === 'none' ? 'claimed' : prev.source,
+      lockoutRetryAfterSec: 0,
     }));
     if (token) {
       try {
@@ -1050,9 +1096,15 @@ export default function App() {
       const res = await authFetch(`/api/sessions/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
-      const data = (await res.json()) as { workspace?: WorkspaceState };
+      const data = (await res.json()) as {
+        workspace?: WorkspaceState;
+        fileDeleteWarnings?: string[];
+      };
       if (res.ok && data.workspace) {
         setWorkspace(data.workspace);
+        if (Array.isArray(data.fileDeleteWarnings) && data.fileDeleteWarnings.length > 0) {
+          setChatError(data.fileDeleteWarnings.join(' '));
+        }
       }
     } catch {
       setChatError('Could not delete thread.');
@@ -1108,12 +1160,18 @@ export default function App() {
       const res = await authFetch('/api/sessions', {
         method: 'DELETE',
       });
-      const data = (await res.json()) as { workspace?: WorkspaceState };
+      const data = (await res.json()) as {
+        workspace?: WorkspaceState;
+        fileDeleteWarnings?: string[];
+      };
       if (res.ok && data.workspace) {
         setWorkspace(data.workspace);
         setPrivateMessages([]);
         setSelectedAgentId('auto');
         setConsolidateNotice(null);
+        if (Array.isArray(data.fileDeleteWarnings) && data.fileDeleteWarnings.length > 0) {
+          setChatError(data.fileDeleteWarnings.join(' '));
+        }
         return true;
       }
       return false;
@@ -1175,10 +1233,6 @@ export default function App() {
         recordClientError(msg, 'backup-export');
         return { ok: false, error: msg };
       }
-      if (data.workspace && !privateMode) {
-        setWorkspace(data.workspace);
-      }
-
       const dateTag = new Date().toISOString().slice(0, 10);
       const filename = `project-jarvis-backup-${dateTag}.json`;
       const blob = new Blob([JSON.stringify(data.backup, null, 2)], {
@@ -1193,6 +1247,19 @@ export default function App() {
       a.remove();
       URL.revokeObjectURL(url);
 
+      if (!privateMode) {
+        if (data.workspace) {
+          setWorkspace(data.workspace);
+        }
+        try {
+          localStorage.removeItem(BACKUP_REMINDER_SNOOZED_UNTIL_KEY);
+        } catch {
+          // Ignore storage removal errors
+        }
+        setBackupReminderSnoozedUntilMs(null);
+        setBackupReminderNowMs(Date.now());
+      }
+
       return { ok: true, filename };
     } catch (err) {
       const msg = formatUserFriendlyError(err, 'network');
@@ -1200,6 +1267,18 @@ export default function App() {
       return { ok: false, error: msg };
     }
   }, [authFetch, privateMode, recordClientError]);
+
+  const handleSnoozeBackupReminder = useCallback(() => {
+    const nowMs = Date.now();
+    const until = getBackupReminderSnoozeUntil(nowMs);
+    try {
+      localStorage.setItem(BACKUP_REMINDER_SNOOZED_UNTIL_KEY, String(until));
+    } catch {
+      // Ignore storage write errors
+    }
+    setBackupReminderSnoozedUntilMs(until);
+    setBackupReminderNowMs(nowMs);
+  }, []);
 
   const handleRestoreFullBackup = useCallback(
     async (
@@ -1291,6 +1370,7 @@ export default function App() {
           warning?: boolean;
           sensitiveMatches?: SensitiveDataMatch[];
           error?: string;
+          remoteFileDeleteWarning?: string;
         };
         if (res.status === 422 && data.warning) {
           return {
@@ -1304,11 +1384,20 @@ export default function App() {
           if (uploadId) releaseLocalAttachment(uploadId);
           if (Array.isArray(data.documents)) setLibraryDocuments(data.documents);
           if (data.stats) setLibraryStats(data.stats);
-          return { ok: true, document: data.document };
+          return {
+            ok: true,
+            document: data.document,
+            ...(data.remoteFileDeleteWarning
+              ? { remoteFileDeleteWarning: data.remoteFileDeleteWarning }
+              : {}),
+          };
         }
         return {
           ok: false,
           error: data.error || 'Could not add document to Personal Library.',
+          ...(data.remoteFileDeleteWarning
+            ? { remoteFileDeleteWarning: data.remoteFileDeleteWarning }
+            : {}),
         };
       } catch (err) {
         return { ok: false, error: formatUserFriendlyError(err, 'network') };
@@ -1433,6 +1522,7 @@ export default function App() {
           warning?: boolean;
           sensitiveMatches?: SensitiveDataMatch[];
           error?: string;
+          remoteFileDeleteWarning?: string;
         };
         if (res.status === 422 && data.warning) {
           return {
@@ -1447,6 +1537,9 @@ export default function App() {
             ok: true,
             studyPack: data.studyPack,
             fallbackUsed: Boolean(data.fallbackUsed),
+            ...(data.remoteFileDeleteWarning
+              ? { remoteFileDeleteWarning: data.remoteFileDeleteWarning }
+              : {}),
           };
         }
         return {
@@ -1465,9 +1558,12 @@ export default function App() {
     [authFetch]
   );
 
-  const handleAttachFile = useCallback((file: FileAttachment | null) => {
-    const slim = stripHeavyAttachmentState(file);
-    setFileAttachment((prev) => {
+  const handleAttachFile = useCallback(
+    (file: FileAttachment | null) => {
+      const slim = stripHeavyAttachmentState(file);
+      const prev = fileAttachmentRef.current;
+      fileAttachmentRef.current = slim;
+      setFileAttachment(slim);
       if (
         prev?.uploadId &&
         prev.uploadId !== slim?.uploadId &&
@@ -1475,10 +1571,28 @@ export default function App() {
       ) {
         releaseLocalAttachment(prev.uploadId);
       }
-      return slim;
-    });
-    if (slim) setChatError(null);
-  }, []);
+      const isDifferentRemoteFile =
+        Boolean(prev && (prev.fileUri || prev.geminiFileName)) &&
+        (prev?.fileUri !== slim?.fileUri ||
+          prev?.geminiFileName !== slim?.geminiFileName);
+      const heldByFailedRetry =
+        Boolean(lastFailedChatRef.current?.fileAttachment) &&
+        lastFailedChatRef.current?.fileAttachment?.fileUri === prev?.fileUri &&
+        lastFailedChatRef.current?.fileAttachment?.geminiFileName ===
+          prev?.geminiFileName;
+      if (prev && isDifferentRemoteFile && !heldByFailedRetry) {
+        void deleteRemoteGeminiFile(authFetch, {
+          geminiFileName: prev.geminiFileName,
+          fileUri: prev.fileUri,
+          name: prev.name,
+        }).then((del) => {
+          if (del.warning) setChatError(del.warning);
+        });
+      }
+      if (slim) setChatError(null);
+    },
+    [authFetch]
+  );
 
   const handleConsumeInitialComposerDraft = useCallback(() => {
     setPendingComposerDraft(null);
@@ -3082,6 +3196,7 @@ export default function App() {
         setupRequired={authState.setupRequired}
         source={authState.source}
         isDark={isDark}
+        initialRetryAfterSec={authState.lockoutRetryAfterSec}
         onToggleTheme={() => setIsDark((d) => !d)}
         onAuthenticated={(token, source) => {
           authTokenRef.current = token;
@@ -3090,6 +3205,7 @@ export default function App() {
             authenticated: true,
             setupRequired: false,
             source,
+            lockoutRetryAfterSec: 0,
           });
           void fetchWorkspace();
         }}
@@ -3135,6 +3251,19 @@ export default function App() {
         onTogglePrivateMode={handleTogglePrivateMode}
       />
       <OfflineBanner />
+      {!privateMode &&
+        shouldShowWeeklyBackupReminder({
+          lastBackupAt: workspace.lastBackupAt ?? null,
+          snoozedUntilMs: backupReminderSnoozedUntilMs,
+          nowMs: backupReminderNowMs,
+        }) && (
+          <BackupReminderBanner
+            lastBackupAt={workspace.lastBackupAt ?? null}
+            nowMs={backupReminderNowMs}
+            onDownloadBackup={handleExportFullBackup}
+            onSnooze={handleSnoozeBackupReminder}
+          />
+        )}
 
       <main className="flex-1 min-h-0 flex flex-col">
         <ReminderAlertBanner
@@ -3218,9 +3347,24 @@ export default function App() {
             onDismissWarning={voice.clearVoiceWarning}
             onDismissError={() => {
               setChatError(null);
-              const failedUploadId = lastFailedChat?.fileAttachment?.uploadId;
+              const failedFile = lastFailedChat?.fileAttachment;
+              const failedUploadId = failedFile?.uploadId;
               if (failedUploadId && failedUploadId !== fileAttachment?.uploadId) {
                 releaseLocalAttachment(failedUploadId);
+              }
+              if (
+                failedFile &&
+                (failedFile.fileUri || failedFile.geminiFileName) &&
+                (failedFile.fileUri !== fileAttachment?.fileUri ||
+                  failedFile.geminiFileName !== fileAttachment?.geminiFileName)
+              ) {
+                void deleteRemoteGeminiFile(authFetch, {
+                  geminiFileName: failedFile.geminiFileName,
+                  fileUri: failedFile.fileUri,
+                  name: failedFile.name,
+                }).then((del) => {
+                  if (del.warning) setChatError(del.warning);
+                });
               }
               setLastFailedChat(null);
               voice.clearVoiceError();

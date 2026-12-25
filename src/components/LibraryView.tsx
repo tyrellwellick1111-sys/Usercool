@@ -24,6 +24,7 @@ import type {
   SensitiveDataMatch,
 } from '../shared/types';
 import type { AuthFetchFn } from '../utils/chunkedUploader';
+import { deleteRemoteGeminiFile } from '../utils/chunkedUploader';
 import { releaseLocalAttachment } from '../utils/attachmentStore';
 import { UploadProgressCard } from './UploadProgressCard';
 
@@ -48,6 +49,7 @@ export interface AddLibraryDocResponse {
   warning?: boolean;
   sensitiveMatches?: SensitiveDataMatch[];
   document?: LibraryDocument;
+  remoteFileDeleteWarning?: string;
 }
 
 interface LibraryViewProps {
@@ -157,6 +159,9 @@ export function LibraryView({
       setNotice(
         `Added "${res.document.title}" (${res.document.chunkCount} section${res.document.chunkCount === 1 ? '' : 's'} indexed${res.document.embeddingModel ? ` · ${res.document.embeddingModel}` : ' · keyword index'}).`
       );
+      if (res.remoteFileDeleteWarning) {
+        setFormError(res.remoteFileDeleteWarning);
+      }
       return;
     }
 
@@ -168,7 +173,12 @@ export function LibraryView({
       return;
     }
 
-    setFormError(res.error || 'Could not add document to Library.');
+    const baseErr = res.error || 'Could not add document to Library.';
+    setFormError(
+      res.remoteFileDeleteWarning
+        ? `${baseErr} (${res.remoteFileDeleteWarning})`
+        : baseErr
+    );
   };
 
   const handleSubmitNote = async (e: React.FormEvent) => {
@@ -494,8 +504,18 @@ export function LibraryView({
               <button
                 type="button"
                 onClick={() => {
-                  releaseLocalAttachment(pendingSensitive.payload.uploadId);
+                  const cancelled = pendingSensitive.payload;
+                  releaseLocalAttachment(cancelled.uploadId);
                   setPendingSensitive(null);
+                  if (cancelled.fileUri || cancelled.geminiFileName) {
+                    void deleteRemoteGeminiFile(authFetch, {
+                      geminiFileName: cancelled.geminiFileName,
+                      fileUri: cancelled.fileUri,
+                      name: cancelled.fileName || cancelled.title,
+                    }).then((del) => {
+                      if (del.warning) setFormError(del.warning);
+                    });
+                  }
                 }}
                 className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium"
               >

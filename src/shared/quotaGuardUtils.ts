@@ -1,4 +1,8 @@
-import type { FreeQuotaGuardStatus, FreeTierModelId } from './types.ts';
+import type {
+  ApiQuotaTelemetry,
+  FreeQuotaGuardStatus,
+  FreeTierModelId,
+} from './types.ts';
 
 export const DEFAULT_DAILY_FREE_QUOTA_LIMIT = 1500;
 export const DEFAULT_QUOTA_WARNING_RATIO = 0.8; // 80% of daily quota limit
@@ -48,12 +52,20 @@ export function evaluateQuotaGuard(params: {
 export function resolveModelWithQuotaGuard(params: {
   requestedModel: FreeTierModelId;
   guardStatus: Pick<FreeQuotaGuardStatus, 'guardActive' | 'notice'>;
+  liteMode?: boolean;
 }): {
   model: FreeTierModelId;
   switched: boolean;
   notice: string | null;
 } {
-  const { requestedModel, guardStatus } = params;
+  const { requestedModel, guardStatus, liteMode = false } = params;
+  if (liteMode && requestedModel === 'gemini-4-hydrogen') {
+    return {
+      model: 'gemini-3.5-flash-lite',
+      switched: true,
+      notice: 'Lite mode is ON: using gemini-3.5-flash-lite only to conserve free-tier quota.',
+    };
+  }
   if (guardStatus.guardActive && requestedModel === 'gemini-4-hydrogen') {
     return {
       model: 'gemini-3.5-flash-lite',
@@ -70,6 +82,70 @@ export function resolveModelWithQuotaGuard(params: {
     notice: null,
   };
 }
+
+function getQuotaIstDateKey(now: Date = new Date()): string {
+  const istMs = now.getTime() + 5.5 * 60 * 60 * 1000;
+  return new Date(istMs).toISOString().slice(0, 10);
+}
+
+export interface DailyQuotaTracker {
+  recordCall: (model: string, now?: Date) => void;
+  record429: (now?: Date) => void;
+  getSnapshot: (now?: Date) => ApiQuotaTelemetry;
+  reset: (now?: Date) => void;
+}
+
+export function createDailyQuotaTracker(initialNow: Date = new Date()): DailyQuotaTracker {
+  let dateIst = getQuotaIstDateKey(initialNow);
+  let totalCalls = 0;
+  let callsByModel: Record<string, number> = {};
+  let errors429Count = 0;
+  let last429At: string | null = null;
+
+  const ensureCurrentDay = (now: Date) => {
+    const currentKey = getQuotaIstDateKey(now);
+    if (currentKey !== dateIst) {
+      dateIst = currentKey;
+      totalCalls = 0;
+      callsByModel = {};
+      errors429Count = 0;
+      last429At = null;
+    }
+  };
+
+  return {
+    recordCall(model: string, now: Date = new Date()) {
+      ensureCurrentDay(now);
+      const safeModel = String(model ?? '').trim() || 'unknown';
+      totalCalls += 1;
+      callsByModel[safeModel] = (callsByModel[safeModel] ?? 0) + 1;
+    },
+    record429(now: Date = new Date()) {
+      ensureCurrentDay(now);
+      errors429Count += 1;
+      last429At = now.toISOString();
+    },
+    getSnapshot(now: Date = new Date()): ApiQuotaTelemetry {
+      ensureCurrentDay(now);
+      return {
+        dateIst,
+        totalCalls,
+        callsByModel: { ...callsByModel },
+        errors429Count,
+        last429At,
+      };
+    },
+    reset(now: Date = new Date()) {
+      dateIst = getQuotaIstDateKey(now);
+      totalCalls = 0;
+      callsByModel = {};
+      errors429Count = 0;
+      last429At = null;
+    },
+  };
+}
+
+export const serverQuotaTracker = createDailyQuotaTracker();
 
 export const SEARCH_GROUNDING_COOLDOWN_MS = 30 * 60 * 1000;
 

@@ -817,9 +817,18 @@ export function selectModelForTurn(params: {
   hasAttachment: boolean;
   delegationDepth: number;
   allowSearch: boolean;
+  liteMode?: boolean;
 }): FreeTierModelId {
-  const { agent, prompt, fastPath, hasAttachment, delegationDepth, allowSearch } = params;
-  if (fastPath) {
+  const {
+    agent,
+    prompt,
+    fastPath,
+    hasAttachment,
+    delegationDepth,
+    allowSearch,
+    liteMode = false,
+  } = params;
+  if (liteMode || fastPath) {
     return 'gemini-3.5-flash-lite';
   }
   if (hasAttachment) {
@@ -2117,8 +2126,12 @@ export function resolveModelFallback(params: {
   currentModel: string;
   attemptedModels: string[];
   errStatus: number;
+  liteMode?: boolean;
 }): { nextModel: FreeTierModelId; reason: string } | null {
-  const { currentModel, attemptedModels, errStatus } = params;
+  const { currentModel, attemptedModels, errStatus, liteMode = false } = params;
+  if (liteMode) {
+    return null;
+  }
   const eligible =
     errStatus === 429 || errStatus === 503 || errStatus === 504 || errStatus === 404;
   if (!eligible) {

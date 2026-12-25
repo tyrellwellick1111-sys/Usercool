@@ -1,10 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BACKUP_REMINDER_SNOOZE_MS,
   buildFullBackupPayload,
+  getBackupReminderSnoozeUntil,
+  getDaysSinceLastBackup,
   JARVIS_BACKUP_FORMAT,
   JARVIS_BACKUP_VERSION,
+  parseBackupTimestampMs,
+  shouldShowWeeklyBackupReminder,
   validateAndApplyBackupToWorkspace,
+  WEEKLY_BACKUP_INTERVAL_MS,
 } from './backupUtils.ts';
 import {
   createDefaultDailyBriefingRoutine,
@@ -269,3 +275,116 @@ test('formatUserFriendlyError produces plain-language errors for quota, network,
   const ttsMsg = formatUserFriendlyError('', 'tts');
   assert.match(ttsMsg, /Voice playback failed/i);
 });
+
+test('shouldShowWeeklyBackupReminder shows when never backed up or invalid timestamp', () => {
+  const nowMs = Date.now();
+  assert.equal(
+    shouldShowWeeklyBackupReminder({ lastBackupAt: null, snoozedUntilMs: null, nowMs }),
+    true
+  );
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: undefined,
+      snoozedUntilMs: null,
+      nowMs,
+    }),
+    true
+  );
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: 'not-a-valid-date',
+      snoozedUntilMs: null,
+      nowMs,
+    }),
+    true
+  );
+  assert.equal(getDaysSinceLastBackup(null, nowMs), null);
+  assert.equal(getDaysSinceLastBackup('invalid', nowMs), null);
+});
+
+test('shouldShowWeeklyBackupReminder enforces 7-day threshold using relative timestamps', () => {
+  const nowMs = Date.now();
+  const almostSevenDaysAgo = new Date(
+    nowMs - WEEKLY_BACKUP_INTERVAL_MS + 1000
+  ).toISOString();
+  const exactlySevenDaysAgo = new Date(
+    nowMs - WEEKLY_BACKUP_INTERVAL_MS
+  ).toISOString();
+  const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString();
+
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: almostSevenDaysAgo,
+      snoozedUntilMs: null,
+      nowMs,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: exactlySevenDaysAgo,
+      snoozedUntilMs: null,
+      nowMs,
+    }),
+    true
+  );
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: tenDaysAgo,
+      snoozedUntilMs: null,
+      nowMs,
+    }),
+    true
+  );
+  assert.equal(getDaysSinceLastBackup(almostSevenDaysAgo, nowMs), 6);
+  assert.equal(getDaysSinceLastBackup(exactlySevenDaysAgo, nowMs), 7);
+  assert.equal(getDaysSinceLastBackup(tenDaysAgo, nowMs), 10);
+});
+
+test('Later snooze hides reminder for 1 day and falls back cleanly on invalid snooze', () => {
+  const nowMs = Date.now();
+  const snoozeUntil = getBackupReminderSnoozeUntil(nowMs);
+  assert.equal(snoozeUntil - nowMs, BACKUP_REMINDER_SNOOZE_MS);
+
+  const overdueIso = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString();
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: overdueIso,
+      snoozedUntilMs: snoozeUntil,
+      nowMs: snoozeUntil - 1,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: overdueIso,
+      snoozedUntilMs: snoozeUntil,
+      nowMs: snoozeUntil,
+    }),
+    true
+  );
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: null,
+      snoozedUntilMs: snoozeUntil,
+      nowMs,
+    }),
+    false
+  );
+
+  // Invalid snooze values safely show the reminder
+  assert.equal(parseBackupTimestampMs(''), null);
+  assert.equal(parseBackupTimestampMs('abc'), null);
+  assert.equal(parseBackupTimestampMs(0), null);
+  assert.equal(parseBackupTimestampMs(-100), null);
+  assert.equal(parseBackupTimestampMs(String(snoozeUntil)), snoozeUntil);
+  assert.equal(
+    shouldShowWeeklyBackupReminder({
+      lastBackupAt: null,
+      snoozedUntilMs: Number.NaN,
+      nowMs,
+    }),
+    true
+  );
+});
+

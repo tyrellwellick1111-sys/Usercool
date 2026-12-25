@@ -820,6 +820,35 @@ export function SettingsView({
               </button>
             </div>
 
+            <div className="py-3 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  Lite mode (flash-lite only)
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  When ON, all AI calls use the lighter gemini-3.5-flash-lite model only to reduce free-tier quota usage.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                data-testid="lite-mode-switch"
+                aria-checked={Boolean(securitySettings.liteMode)}
+                onClick={() =>
+                  void onUpdateSecuritySettings({
+                    liteMode: !securitySettings.liteMode,
+                  })
+                }
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  securitySettings.liteMode
+                    ? 'border-blue-600/40 bg-blue-600/10 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {securitySettings.liteMode ? 'Lite ON' : 'Lite OFF'}
+              </button>
+            </div>
+
             {onTogglePrivateMode && (
               <div className="py-3 flex flex-wrap items-center justify-between gap-3">
                 <div>

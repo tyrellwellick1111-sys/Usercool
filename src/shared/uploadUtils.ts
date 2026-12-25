@@ -121,6 +121,57 @@ export function isValidGeminiFileUri(uri: unknown): uri is string {
   );
 }
 
+const VALID_GEMINI_FILE_NAME_RE = /^files\/[a-zA-Z0-9._-]+$/;
+
+export function extractGeminiFileName(
+  ref?: {
+    geminiFileName?: string | null;
+    fileUri?: string | null;
+  } | null
+): string | null {
+  if (!ref) return null;
+  if (typeof ref.geminiFileName === 'string') {
+    const cleaned = ref.geminiFileName.trim();
+    if (VALID_GEMINI_FILE_NAME_RE.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  if (typeof ref.fileUri === 'string') {
+    const trimmed = ref.fileUri.trim();
+    const match = trimmed.match(/\/files\/([a-zA-Z0-9._-]+)(?:[?#]|$)/);
+    if (match?.[1]) {
+      return `files/${match[1]}`;
+    }
+  }
+  return null;
+}
+
+export function buildGeminiFileDeleteFailureMessage(label?: string): string {
+  const cleanLabel = typeof label === 'string' ? label.trim().slice(0, 80) : '';
+  const subject = cleanLabel ? `"${cleanLabel}"` : 'the uploaded file';
+  return `Could not delete ${subject} from Gemini Files right now. It will auto-expire within 48 hours.`;
+}
+
+export function collectUniqueGeminiFileRefs(
+  messages: ReadonlyArray<{ uploadedFileRef?: UploadedFileRef | null }>
+): Array<{ geminiFileName: string; fileUri: string; name: string }> {
+  const seen = new Set<string>();
+  const refs: Array<{ geminiFileName: string; fileUri: string; name: string }> = [];
+  for (const msg of messages) {
+    const ref = msg.uploadedFileRef;
+    if (!ref) continue;
+    const geminiFileName = extractGeminiFileName(ref);
+    if (!geminiFileName || seen.has(geminiFileName)) continue;
+    seen.add(geminiFileName);
+    refs.push({
+      geminiFileName,
+      fileUri: ref.fileUri,
+      name: ref.name,
+    });
+  }
+  return refs;
+}
+
 export function inspectMagicBytes(
   kind: AttachmentKind,
   mimeType: string,

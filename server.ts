@@ -66,8 +66,13 @@ import {
 import {
   evaluateQuotaGuard,
   resolveModelWithQuotaGuard,
+  serverQuotaTracker,
 } from './src/shared/quotaGuardUtils.ts';
-import { computeGeminiExpiryIso } from './src/shared/uploadUtils.ts';
+import {
+  collectUniqueGeminiFileRefs,
+  computeGeminiExpiryIso,
+  extractGeminiFileName,
+} from './src/shared/uploadUtils.ts';
 import {
   MAX_RAW_CHUNK_BYTES,
   type UploadHttpError,
@@ -104,6 +109,7 @@ import {
   executeAutomationRoutine,
 } from './server/automationEngine.ts';
 import {
+  createLoginLockoutStore,
   extractBearerToken,
   getConfiguredEnvPasscode,
   hashPasscode,
@@ -156,6 +162,8 @@ const VALID_AGENT_IDS = new Set([
 
 // Bounded in-memory rate limiter for API endpoints
 const rateLimiter = createRateLimiterStore(60_000, 2000);
+// Bounded in-memory login lockout: 5 wrong attempts -> 15-minute block per client IP
+const loginLockout = createLoginLockoutStore();
 
 function rateLimit(maxPerMinute: number) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -177,37 +185,13 @@ let lastModelUsed = 'gemini-3.5-flash-lite';
 let lastFallbackStatus: FallbackStatusInfo | null = null;
 let lastServerError: { message: string; context: string; timestamp: string } | null =
   null;
-let dailyRequestsCount = 0;
-let dailyRequestsResetDateKey = getIstDateKey(new Date());
-let lastQuotaErrorEncounteredAt: string | null = null;
-
-function incrementDailyRequestCount(isQuotaError = false) {
-  const currentKey = getIstDateKey(new Date());
-  if (currentKey !== dailyRequestsResetDateKey) {
-    dailyRequestsCount = 0;
-    dailyRequestsResetDateKey = currentKey;
-    lastQuotaErrorEncounteredAt = null;
-  }
-  dailyRequestsCount += 1;
-  if (isQuotaError) {
-    lastQuotaErrorEncounteredAt = new Date().toISOString();
-  }
-}
 
 function getActiveQuotaGuardStatus() {
-  const currentKey = getIstDateKey(new Date());
-  if (currentKey !== dailyRequestsResetDateKey) {
-    dailyRequestsCount = 0;
-    dailyRequestsResetDateKey = currentKey;
-    lastQuotaErrorEncounteredAt = null;
-  }
-  const quotaErrorToday = Boolean(
-    lastQuotaErrorEncounteredAt &&
-      getIstDateKey(new Date(lastQuotaErrorEncounteredAt)) === currentKey
-  );
+  const quotaSnap = serverQuotaTracker.getSnapshot(new Date());
   return evaluateQuotaGuard({
-    dailyRequestsUsed: dailyRequestsCount,
-    quotaErrorEncounteredToday: quotaErrorToday,
+    dailyRequestsUsed: quotaSnap.totalCalls,
+    quotaErrorEncounteredToday: quotaSnap.errors429Count > 0,
+    lastSwitchedAt: quotaSnap.last429At,
   });
 }
 
@@ -367,10 +351,14 @@ async function startServer() {
     const source = envPass ? 'env' : claimedHash ? 'claimed' : 'none';
     const token = extractBearerToken(req.headers.authorization);
     const authenticated = Boolean(verifySessionToken(token));
+    const lockout = loginLockout.getStatus(req.ip || 'local');
     res.json({
       authenticated,
       setupRequired: source === 'none',
       source,
+      locked: lockout.locked,
+      retryAfterSec: lockout.retryAfterSec,
+      lockedUntil: lockout.lockedUntil,
     });
   });
 
@@ -418,6 +406,19 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', rateLimit(10), async (req, res) => {
+    const loginKey = req.ip || 'local';
+    const lockoutStatus = loginLockout.getStatus(loginKey);
+    if (lockoutStatus.locked) {
+      res.setHeader('Retry-After', String(lockoutStatus.retryAfterSec));
+      res.status(429).json({
+        error: `Too many wrong passcode attempts. Login is blocked for ${Math.ceil(lockoutStatus.retryAfterSec / 60)} minute${Math.ceil(lockoutStatus.retryAfterSec / 60) === 1 ? '' : 's'}.`,
+        locked: true,
+        retryAfterSec: lockoutStatus.retryAfterSec,
+        lockedUntil: lockoutStatus.lockedUntil,
+      });
+      return;
+    }
+
     const body = (req.body ?? {}) as Record<string, unknown>;
     const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
     if (!passcode || passcode.length > 128) {
@@ -425,12 +426,32 @@ async function startServer() {
       return;
     }
 
+    const respondInvalidPasscode = () => {
+      const updated = loginLockout.recordFailure(loginKey);
+      if (updated.locked) {
+        res.setHeader('Retry-After', String(updated.retryAfterSec));
+        res.status(429).json({
+          error: 'Too many wrong passcode attempts. Login is blocked for 15 minutes.',
+          locked: true,
+          retryAfterSec: updated.retryAfterSec,
+          lockedUntil: updated.lockedUntil,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: 'Invalid workspace passcode.',
+        remainingAttempts: updated.remainingAttempts,
+        failedAttempts: updated.failedAttempts,
+      });
+    };
+
     const envPass = getConfiguredEnvPasscode();
     if (envPass) {
       if (!verifyEnvPasscode(passcode, envPass)) {
-        res.status(401).json({ error: 'Invalid workspace passcode.' });
+        respondInvalidPasscode();
         return;
       }
+      loginLockout.recordSuccess(loginKey);
       const session = issueSessionToken();
       res.json({
         token: session.token,
@@ -449,10 +470,11 @@ async function startServer() {
     }
 
     if (!verifyPasscodeHash(passcode, claimedHash)) {
-      res.status(401).json({ error: 'Invalid workspace passcode.' });
+      respondInvalidPasscode();
       return;
     }
 
+    loginLockout.recordSuccess(loginKey);
     const session = issueSessionToken();
     res.json({
       token: session.token,
@@ -594,13 +616,65 @@ async function startServer() {
     }
   );
 
+  app.post('/api/uploads/delete-file', rateLimit(60), async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const geminiFileName =
+      typeof body.geminiFileName === 'string' ? body.geminiFileName : undefined;
+    const fileUri = typeof body.fileUri === 'string' ? body.fileUri : undefined;
+    const name = typeof body.name === 'string' ? body.name : undefined;
+
+    const resourceName = extractGeminiFileName({ geminiFileName, fileUri });
+    if (!resourceName) {
+      res.status(400).json({
+        deleted: false,
+        error: 'Invalid or missing Gemini file identifier.',
+      });
+      return;
+    }
+
+    // Do not delete a file that is still referenced by a saved chat session (follow-up questions need it)
+    const snapshot = await readWorkspace().catch(() => null);
+    if (snapshot) {
+      const stillReferenced = snapshot.sessions.some((s) =>
+        s.messages.some(
+          (m) => extractGeminiFileName(m.uploadedFileRef) === resourceName
+        )
+      );
+      if (stillReferenced) {
+        res.json({ ok: true, deleted: false, stillReferenced: true });
+        return;
+      }
+    }
+
+    const outcome = await uploadManager.deleteGeminiFile({
+      geminiFileName: resourceName,
+      fileUri,
+      name,
+    });
+    res.json({
+      ok: true,
+      deleted: outcome.deleted,
+      ...(outcome.alreadyGone ? { alreadyGone: true } : {}),
+      ...(outcome.error ? { warning: outcome.error } : {}),
+    });
+  });
+
   app.delete('/api/uploads/:id', rateLimit(60), requireValidIdParam, async (req, res) => {
     try {
-      await uploadManager.cancelUpload(
+      const result = await uploadManager.cancelUpload(
         getAuthUserKey(res),
         sanitizeText(req.params.id, 64)
       );
-      res.json({ ok: true, cancelled: true });
+      res.json({
+        ok: true,
+        cancelled: true,
+        ...(typeof result.fileDeleted === 'boolean'
+          ? { fileDeleted: result.fileDeleted }
+          : {}),
+        ...(result.fileDeleteWarning
+          ? { fileDeleteWarning: result.fileDeleteWarning }
+          : {}),
+      });
     } catch (err) {
       const uErr = err as UploadHttpError;
       res.status(uErr.status || 404).json({
@@ -621,16 +695,23 @@ async function startServer() {
     const pendingReminders = reminders.filter((r) => r.status !== 'completed');
     const missedReminders = pendingReminders.filter((r) => Boolean(r.missed));
     const quotaGuardStatus = getActiveQuotaGuardStatus();
+    const quotaTelemetry = serverQuotaTracker.getSnapshot(new Date());
+    const liteMode = Boolean(workspace?.securitySettings?.liteMode);
 
     const snapshot: HealthStatusSnapshot = {
       ok: true,
       geminiConfigured: isGeminiConfigured(),
       authConfigured: Boolean(envPass || claimedHash),
-      defaultFastModel: quotaGuardStatus.guardActive ? 'gemini-3.5-flash-lite' : 'gemini-3.5-flash-lite',
-      complexModel: quotaGuardStatus.guardActive ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen',
+      liteMode,
+      defaultFastModel: 'gemini-3.5-flash-lite',
+      complexModel:
+        liteMode || quotaGuardStatus.guardActive
+          ? 'gemini-3.5-flash-lite'
+          : 'gemini-4-hydrogen',
       lastModelUsed,
       fallbackStatus: lastFallbackStatus,
       quotaGuard: quotaGuardStatus,
+      quotaTelemetry,
       memoryCount: workspace?.memories.length ?? 0,
       remindersCount: reminders.length,
       pendingRemindersCount: pendingReminders.length,
@@ -1156,6 +1237,17 @@ async function startServer() {
       updateModelAndFallbackTelemetry(turnResult);
 
       if (ctx.privateMode) {
+        let fileDeleteWarning: string | undefined;
+        if (ctx.fileAttachment?.fileUri || ctx.fileAttachment?.geminiFileName) {
+          const delOutcome = await uploadManager.deleteGeminiFile({
+            geminiFileName: ctx.fileAttachment.geminiFileName,
+            fileUri: ctx.fileAttachment.fileUri,
+            name: ctx.fileAttachment.name,
+          });
+          if (!delOutcome.deleted && delOutcome.error) {
+            fileDeleteWarning = delOutcome.error;
+          }
+        }
         const ephemeralAssistant: ChatMessage = {
           id: createId('msg'),
           role: 'assistant',
@@ -1187,6 +1279,7 @@ async function startServer() {
           message: ephemeralAssistant,
           privateMode: true,
           timing: turnResult.timing,
+          ...(fileDeleteWarning ? { fileDeleteWarning } : {}),
         });
         return;
       }
@@ -1298,9 +1391,10 @@ async function startServer() {
         !fastPath &&
         ctx.activeAgent.enableSearchGrounding &&
         (ctx.snapshot.securitySettings?.allowWebGrounding ?? true);
+      const liteMode = Boolean(ctx.snapshot.securitySettings?.liteMode);
       const initialModel = localTurn
         ? 'local-command'
-        : fastPath
+        : liteMode || fastPath
           ? 'gemini-3.5-flash-lite'
           : selectModelForTurn({
               agent: ctx.activeAgent,
@@ -1309,18 +1403,16 @@ async function startServer() {
               hasAttachment,
               allowSearch,
               delegationDepth: 0,
+              liteMode,
             });
 
       const quotaGuard = getActiveQuotaGuardStatus();
       const guardedModelResolution = resolveModelWithQuotaGuard({
         requestedModel: initialModel as FreeTierModelId,
         guardStatus: quotaGuard,
+        liteMode,
       });
       const effectiveModel = guardedModelResolution.model;
-
-      if (!localTurn) {
-        incrementDailyRequestCount(false);
-      }
 
       sendEvent('start', {
         agentId: ctx.activeAgent.id,
@@ -1419,10 +1511,22 @@ async function startServer() {
           recalledMemoryIds: turnResult.recalledMemoryIds,
           createdAt: new Date().toISOString(),
         };
+        let fileDeleteWarning: string | undefined;
+        if (ctx.fileAttachment?.fileUri || ctx.fileAttachment?.geminiFileName) {
+          const delOutcome = await uploadManager.deleteGeminiFile({
+            geminiFileName: ctx.fileAttachment.geminiFileName,
+            fileUri: ctx.fileAttachment.fileUri,
+            name: ctx.fileAttachment.name,
+          });
+          if (!delOutcome.deleted && delOutcome.error) {
+            fileDeleteWarning = delOutcome.error;
+          }
+        }
         sendEvent('done', {
           message: ephemeralAssistant,
           privateMode: true,
           timing: turnResult.timing,
+          ...(fileDeleteWarning ? { fileDeleteWarning } : {}),
         });
         res.end();
         return;
@@ -1508,8 +1612,9 @@ async function startServer() {
           : 'Clear, poised, articulate personal assistant briefing';
 
     try {
-      const response = await withGeminiRetry(() =>
-        ttsAi.models.generateContent({
+      const response = await withGeminiRetry(() => {
+        serverQuotaTracker.recordCall('gemini-3.8-flash-lite-tts');
+        return ttsAi.models.generateContent({
           model: 'gemini-3.8-flash-lite-tts',
           contents: [
             {
@@ -1532,8 +1637,8 @@ async function startServer() {
               },
             },
           },
-        })
-      );
+        });
+      });
 
       const base64Audio =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
@@ -1549,6 +1654,9 @@ async function startServer() {
       });
     } catch (err) {
       const formatted = formatGeminiError(err, 'POST /api/tts');
+      if (formatted.status === 429) {
+        serverQuotaTracker.record429();
+      }
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
@@ -1569,8 +1677,9 @@ async function startServer() {
     const langPref = normalizeVoiceLanguage(reqBody.language);
 
     try {
-      const response = await withGeminiRetry(() =>
-        ai.models.generateContent({
+      const response = await withGeminiRetry(() => {
+        serverQuotaTracker.recordCall('gemini-3.5-transcribe');
+        return ai.models.generateContent({
           model: 'gemini-3.5-transcribe',
           contents: {
             parts: [
@@ -1583,14 +1692,17 @@ async function startServer() {
               { text: buildTranscriptionPrompt(langPref) },
             ],
           },
-        })
-      );
+        });
+      });
 
       res.json({
         transcript: (response.text ?? '').trim(),
       });
     } catch (err) {
       const formatted = formatGeminiError(err, 'POST /api/transcribe');
+      if (formatted.status === 429) {
+        serverQuotaTracker.record429();
+      }
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
@@ -1845,6 +1957,7 @@ async function startServer() {
       const outcome = await addLibraryDocumentToStore({
         payload: body,
         allowSensitive: body.allowSensitive === true,
+        deleteGeminiFile: (ref) => uploadManager.deleteGeminiFile(ref),
       });
 
       if (!outcome.ok) {
@@ -1856,7 +1969,12 @@ async function startServer() {
           });
           return;
         }
-        res.status(outcome.statusCode).json({ error: outcome.error });
+        res.status(outcome.statusCode).json({
+          error: outcome.error,
+          ...(outcome.remoteFileDeleteWarning
+            ? { remoteFileDeleteWarning: outcome.remoteFileDeleteWarning }
+            : {}),
+        });
         return;
       }
 
@@ -1864,6 +1982,9 @@ async function startServer() {
         document: outcome.document,
         documents: outcome.documents,
         stats: outcome.stats,
+        ...(outcome.remoteFileDeleteWarning
+          ? { remoteFileDeleteWarning: outcome.remoteFileDeleteWarning }
+          : {}),
       });
     } catch (err) {
       const safe = formatGeminiError(err, 'POST /api/library');
@@ -1940,10 +2061,13 @@ async function startServer() {
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     try {
+      const workspace = await readWorkspace();
       const result = await generateStudyPack({
         topic: body.topic,
         fileAttachment: body.fileAttachment,
         allowSensitive: body.allowSensitive === true,
+        liteMode: Boolean(workspace.securitySettings?.liteMode),
+        deleteGeminiFile: (ref) => uploadManager.deleteGeminiFile(ref),
       });
 
       if (!result.ok) {
@@ -1975,6 +2099,9 @@ async function startServer() {
       res.json({
         studyPack: result.studyPack,
         fallbackUsed: result.fallbackUsed,
+        ...(result.remoteFileDeleteWarning
+          ? { remoteFileDeleteWarning: result.remoteFileDeleteWarning }
+          : {}),
       });
     } catch (err) {
       const safe = formatGeminiError(err, 'POST /api/study/generate');
@@ -2446,7 +2573,11 @@ async function startServer() {
   });
 
   app.delete('/api/sessions', rateLimit(30), async (_req, res) => {
+    let filesToDelete: ReturnType<typeof collectUniqueGeminiFileRefs> = [];
     const { state } = await updateWorkspace((draft) => {
+      filesToDelete = collectUniqueGeminiFileRefs(
+        draft.sessions.flatMap((s) => s.messages)
+      );
       const now = new Date().toISOString();
       const freshSession: ConversationSession = {
         id: createId('session'),
@@ -2461,22 +2592,57 @@ async function startServer() {
       draft.agentRuns = [];
     });
 
-    res.json({ deletedAll: true, workspace: state });
+    const deleteSummary =
+      filesToDelete.length > 0
+        ? await uploadManager.deleteGeminiFiles(filesToDelete)
+        : { deletedCount: 0, warnings: [] as string[] };
+
+    res.json({
+      deletedAll: true,
+      workspace: state,
+      ...(deleteSummary.warnings.length > 0
+        ? { fileDeleteWarnings: deleteSummary.warnings }
+        : {}),
+    });
   });
 
   app.delete('/api/sessions/:id', rateLimit(60), requireValidIdParam, async (req, res) => {
     const id = sanitizeText(req.params.id, 64);
+    let filesToDelete: ReturnType<typeof collectUniqueGeminiFileRefs> = [];
     const { state } = await updateWorkspace((draft) => {
       if (draft.sessions.length <= 1) {
         return;
       }
-      draft.sessions = draft.sessions.filter((s) => s.id !== id);
+      const target = draft.sessions.find((s) => s.id === id);
+      if (!target) {
+        return;
+      }
+      const remaining = draft.sessions.filter((s) => s.id !== id);
+      const remainingFileNames = new Set(
+        collectUniqueGeminiFileRefs(remaining.flatMap((s) => s.messages)).map(
+          (r) => r.geminiFileName
+        )
+      );
+      filesToDelete = collectUniqueGeminiFileRefs(target.messages).filter(
+        (r) => !remainingFileNames.has(r.geminiFileName)
+      );
+      draft.sessions = remaining;
       if (draft.activeSessionId === id) {
         draft.activeSessionId = draft.sessions[0].id;
       }
     });
 
-    res.json({ workspace: state });
+    const deleteSummary =
+      filesToDelete.length > 0
+        ? await uploadManager.deleteGeminiFiles(filesToDelete)
+        : { deletedCount: 0, warnings: [] as string[] };
+
+    res.json({
+      workspace: state,
+      ...(deleteSummary.warnings.length > 0
+        ? { fileDeleteWarnings: deleteSummary.warnings }
+        : {}),
+    });
   });
 
   app.post('/api/sessions/:id/consolidate', rateLimit(15), requireValidIdParam, async (req, res) => {
@@ -2634,6 +2800,9 @@ async function startServer() {
       }
       if (typeof body.allowWebGrounding === 'boolean') {
         draft.securitySettings.allowWebGrounding = body.allowWebGrounding;
+      }
+      if (typeof body.liteMode === 'boolean') {
+        draft.securitySettings.liteMode = body.liteMode;
       }
     });
 

@@ -49,14 +49,17 @@ export function useAttachmentUpload(params: {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     if (activeUploadIdRef.current) {
-      releaseLocalAttachment(activeUploadIdRef.current);
-      void cancelServerUpload(authFetch, activeUploadIdRef.current);
+      const uploadId = activeUploadIdRef.current;
+      releaseLocalAttachment(uploadId);
+      void cancelServerUpload(authFetch, uploadId).then((res) => {
+        if (res.warning) onError(res.warning);
+      });
       activeUploadIdRef.current = undefined;
     }
     isUploadingRef.current = false;
     setUploadProgress(null);
     setResumeInfo(null);
-  }, [authFetch]);
+  }, [authFetch, onError]);
 
   const runChunkedUpload = useCallback(
     async (

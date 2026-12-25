@@ -46,6 +46,8 @@ import {
   verifyToolExecution,
 } from '../src/shared/jarvisLogic.ts';
 import {
+  type DailyQuotaTracker,
+  serverQuotaTracker,
   serverSearchGroundingCooldown,
   type SearchGroundingCooldownController,
 } from '../src/shared/quotaGuardUtils.ts';
@@ -821,6 +823,7 @@ export async function runAgentTurn(params: {
   now?: Date;
   nowMs?: number;
   searchGroundingCooldown?: SearchGroundingCooldownController;
+  quotaTracker?: DailyQuotaTracker;
 }): Promise<AgentTurnOutput> {
   const startedAt = Date.now();
   const {
@@ -847,6 +850,7 @@ export async function runAgentTurn(params: {
     now: clientNow,
     nowMs,
     searchGroundingCooldown = serverSearchGroundingCooldown,
+    quotaTracker = serverQuotaTracker,
   } = params;
   const researchMode = normalizeResearchMode(rawResearchMode);
   const referenceNow = clientNow ?? new Date();
@@ -866,7 +870,9 @@ export async function runAgentTurn(params: {
     requireExternalApproval: true,
     requireMemoryApproval: false,
     allowWebGrounding: true,
+    liteMode: false,
   };
+  const liteMode = Boolean(securitySettings.liteMode);
   const voiceStyle = normalizeVoiceStyle(workspace.voiceSettings?.voiceStyle);
 
   const buildImmediateNoticeTurn = (replyText: string): AgentTurnOutput => {
@@ -1146,7 +1152,7 @@ export async function runAgentTurn(params: {
   let searchGroundingFallbackUsed = searchBlockedByCooldown;
   let probingAmbiguousSearchFailure = false;
   let fallbackNoticeEmitted = false;
-  let activeModel: string = fastPath
+  let activeModel: string = liteMode || fastPath
     ? 'gemini-3.5-flash-lite'
     : selectModelForTurn({
         agent,
@@ -1155,6 +1161,7 @@ export async function runAgentTurn(params: {
         hasAttachment,
         allowSearch,
         delegationDepth,
+        liteMode,
       });
   const attemptedModels: string[] = [];
 
@@ -1379,8 +1386,9 @@ export async function runAgentTurn(params: {
       ? Math.max(timeoutMs, LARGE_GEMINI_TIMEOUT_MS)
       : timeoutMs;
 
-    const invokeStream = () =>
-      withTimeout(
+    const invokeStream = () => {
+      quotaTracker.recordCall(modelName);
+      return withTimeout(
         activeGeminiClient.models.generateContentStream({
           model: modelName,
           contents,
@@ -1389,9 +1397,11 @@ export async function runAgentTurn(params: {
         roundTimeoutMs,
         `Gemini (${modelName})`
       );
+    };
 
-    const invokeSingle = () =>
-      withTimeout(
+    const invokeSingle = () => {
+      quotaTracker.recordCall(modelName);
+      return withTimeout(
         activeGeminiClient.models.generateContent({
           model: modelName,
           contents,
@@ -1400,6 +1410,7 @@ export async function runAgentTurn(params: {
         roundTimeoutMs,
         `Gemini (${modelName})`
       );
+    };
 
     if (onDelta) {
       const stream = await invokeStream();
@@ -1568,6 +1579,9 @@ export async function runAgentTurn(params: {
           throw typedErr;
         }
         const parsed = parseGeminiErrorDetails(err);
+        if (parsed.status === 429) {
+          quotaTracker.record429();
+        }
 
         if (
           groundingActive &&
@@ -1633,6 +1647,7 @@ export async function runAgentTurn(params: {
                 currentModel: activeModel,
                 attemptedModels,
                 errStatus: parsed.status,
+                liteMode,
               })
             : null;
 
@@ -2450,6 +2465,7 @@ export async function runAgentTurn(params: {
                 timeoutMs,
                 nowMs: params.nowMs,
                 searchGroundingCooldown,
+                quotaTracker,
                 onTool: (subExec) => {
                   onTool?.({
                     ...subExec,
@@ -2571,6 +2587,7 @@ export async function runAgentTurn(params: {
             let searchModel = activeModel;
             const searchStart = Date.now();
             try {
+              quotaTracker.recordCall(searchModel);
               searchResponse = await withTimeout(
                 geminiClient.models.generateContent({
                   model: searchModel,
@@ -2589,6 +2606,10 @@ export async function runAgentTurn(params: {
                 `Gemini Web Search (${searchModel})`
               );
             } catch (searchErr) {
+              const parsedErr = parseGeminiErrorDetails(searchErr);
+              if (parsedErr.status === 429) {
+                quotaTracker.record429();
+              }
               if (isSearchGroundingQuotaError(searchErr, { searchToolAttached: true })) {
                 searchGroundingCooldown.markUnavailable(
                   LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
@@ -2607,15 +2628,16 @@ export async function runAgentTurn(params: {
                 };
                 searchResponse = null;
               } else {
-                const parsedErr = parseGeminiErrorDetails(searchErr);
                 const fallback = resolveModelFallback({
                   currentModel: searchModel,
                   attemptedModels: [],
                   errStatus: parsedErr.status,
+                  liteMode,
                 });
                 if (fallback) {
                   searchModel = fallback.nextModel;
                   try {
+                    quotaTracker.recordCall(searchModel);
                     searchResponse = await withTimeout(
                       geminiClient.models.generateContent({
                         model: searchModel,
@@ -2634,6 +2656,9 @@ export async function runAgentTurn(params: {
                       `Gemini Web Search (${searchModel})`
                     );
                   } catch (retrySearchErr) {
+                    if (parseGeminiErrorDetails(retrySearchErr).status === 429) {
+                      quotaTracker.record429();
+                    }
                     if (
                       isSearchGroundingQuotaError(retrySearchErr, {
                         searchToolAttached: true,
@@ -2959,7 +2984,8 @@ export async function runAgentTurn(params: {
 export async function consolidateSessionMemories(
   session: ConversationSession,
   workspace: WorkspaceState,
-  geminiClient: GeminiClientLike = ai as unknown as GeminiClientLike
+  geminiClient: GeminiClientLike = ai as unknown as GeminiClientLike,
+  quotaTracker: DailyQuotaTracker = serverQuotaTracker
 ): Promise<MemoryItem[]> {
   const transcript = session.messages
     .slice(-10)
@@ -2975,14 +3001,17 @@ export async function consolidateSessionMemories(
   const attemptedModels: string[] = [];
   let response: GenerateContentResponse;
 
+  const liteMode = Boolean(workspace.securitySettings?.liteMode);
+
   while (true) {
     try {
       const thinkingLevel =
         activeModel === 'gemini-3.5-flash-lite'
           ? ThinkingLevel.MINIMAL
           : ThinkingLevel.LOW;
-      response = await withGeminiRetry(() =>
-        geminiClient.models.generateContent({
+      response = await withGeminiRetry(() => {
+        quotaTracker.recordCall(activeModel);
+        return geminiClient.models.generateContent({
           model: activeModel,
           contents: [
             `Extract up to 3 durable, non-trivial facts, user preferences, workflows, or project decisions from this conversation thread.`,
@@ -3010,15 +3039,19 @@ export async function consolidateSessionMemories(
               },
             },
           },
-        })
-      );
+        });
+      });
       break;
     } catch (err) {
       const parsed = parseGeminiErrorDetails(err);
+      if (parsed.status === 429) {
+        quotaTracker.record429();
+      }
       const fallback = resolveModelFallback({
         currentModel: activeModel,
         attemptedModels,
         errStatus: parsed.status,
+        liteMode,
       });
       if (!fallback) throw err;
       attemptedModels.push(activeModel);
