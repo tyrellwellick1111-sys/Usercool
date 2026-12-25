@@ -13,11 +13,14 @@
     "test": "tsx --test src/shared/*.test.ts server/*.test.ts"
   },
   "dependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^3.8.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
+    "eslint": "^10.17.0",
     "express": "^4.21.2",
+    "firebase": "^13.5.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",

@@ -26,6 +26,7 @@ import {
 import { TasksView } from './components/TasksView';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { WeeklySummaryModal } from './components/WeeklySummaryModal';
+import { useCloudSync } from './hooks/useCloudSync';
 import { useVoiceEngine, type VoiceStatus } from './hooks/useVoiceEngine';
 import {
   advanceFocusTick,
@@ -1321,6 +1322,12 @@ export default function App() {
     },
     [authFetch, privateMode, recordClientError]
   );
+
+  const cloudSync = useCloudSync({
+    workspace,
+    privateMode,
+    onRestoreFullBackup: handleRestoreFullBackup,
+  });
 
   const handleAddLibraryDocument = useCallback(
     async (payload: {
@@ -3531,6 +3538,7 @@ export default function App() {
             onRejectAction={handleRejectAction}
             onExportFullBackup={handleExportFullBackup}
             onRestoreFullBackup={handleRestoreFullBackup}
+            cloudSync={cloudSync}
           />
         )}
 

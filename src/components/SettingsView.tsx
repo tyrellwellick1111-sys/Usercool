@@ -18,7 +18,9 @@ import {
   X,
 } from 'lucide-react';
 import { useRef, useState, type ChangeEvent } from 'react';
+import { CloudSyncCard } from './CloudSyncCard';
 import { PWAInstallControl } from './PWAInstallControl';
+import type { CloudSyncState } from '../hooks/useCloudSync';
 import type { RestoreBackupResult } from '../shared/backupUtils';
 import { computeWorkspaceStats } from '../shared/jarvisLogic';
 import {
@@ -87,6 +89,7 @@ interface SettingsViewProps {
     summary?: RestoreBackupResult;
     error?: string;
   }>;
+  cloudSync?: CloudSyncState;
 }
 
 export function SettingsView({
@@ -112,6 +115,7 @@ export function SettingsView({
   onRejectAction,
   onExportFullBackup,
   onRestoreFullBackup,
+  cloudSync,
 }: SettingsViewProps) {
   const [confirmDeleteHistory, setConfirmDeleteHistory] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
@@ -528,6 +532,10 @@ export function SettingsView({
             </section>
           );
         })()}
+
+        {cloudSync && (
+          <CloudSyncCard cloudSync={cloudSync} privateMode={privateMode} />
+        )}
 
         {/* One-Click Full Backup & Restore */}
         <section

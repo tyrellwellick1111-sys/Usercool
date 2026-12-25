@@ -1,0 +1,357 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Per-user metadata for Cloud Firestore workspace sync. Stores no API keys, passcodes, or raw credentials.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "lastBackupAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt", "updatedAt"]
+    },
+    "WorkspaceSettingsDoc": {
+      "title": "Workspace Settings",
+      "description": "Non-secret Jarvis settings synced for the authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "voiceSettings": {
+          "type": "object"
+        },
+        "securitySettings": {
+          "type": "object"
+        },
+        "nudgeSettings": {
+          "type": "object"
+        },
+        "lastBackupAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "voiceSettings", "securitySettings", "createdAt", "updatedAt"]
+    },
+    "MemoryDoc": {
+      "title": "Memory Item",
+      "description": "Persistent user memory record synced under the owner's Firestore subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["core", "episodic", "procedural", "working"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["preference", "fact", "project", "device", "workflow"]
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 20 short string tags."
+        },
+        "importance": {
+          "type": "number"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "accessCount": {
+          "type": "number"
+        },
+        "sourceAgent": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "content", "tier", "category", "tags", "importance", "pinned", "accessCount", "sourceAgent", "createdAt", "updatedAt"]
+    },
+    "TaskDoc": {
+      "title": "Task or Reminder Item",
+      "description": "Persistent user task or IST reminder record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "in_progress", "completed"]
+        },
+        "dueLabel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["task", "reminder"]
+        },
+        "remindAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "repeat": {
+          "type": "string",
+          "enum": ["none", "daily", "weekly"]
+        },
+        "snoozedUntil": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "triggeredAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "missed": {
+          "type": "boolean"
+        },
+        "agentId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "notes", "priority", "status", "dueLabel", "agentId", "createdAt", "updatedAt"]
+    },
+    "NoteDoc": {
+      "title": "Note Item",
+      "description": "Persistent user note record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 20 short string tags."
+        },
+        "sourceAgent": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "content", "tags", "sourceAgent", "createdAt", "updatedAt"]
+    },
+    "RoutineDoc": {
+      "title": "Automation Routine",
+      "description": "User automation routine definition.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "plainText": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "steps": {
+          "type": "array",
+          "description": "Up to 12 routine step objects."
+        },
+        "voiceTrigger": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "scheduleEnabled": {
+          "type": "boolean"
+        },
+        "scheduleTimeIst": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "builtIn": {
+          "type": "boolean"
+        },
+        "lastScheduledRunDateIst": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "description", "plainText", "steps", "voiceTrigger", "scheduleEnabled", "scheduleTimeIst", "builtIn", "createdAt", "updatedAt"]
+    },
+    "SessionDoc": {
+      "title": "Conversation Session",
+      "description": "Sanitized chat session history (heavy file blobs and base64 data URLs stripped before sync).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "messages": {
+          "type": "array",
+          "description": "Up to 60 sanitized chat message objects."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "messages", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Root per-user workspace ownership document (master gate for all subcollections)."
+    },
+    "/users/{userId}/workspace/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettingsDoc" },
+      "description": "Non-secret workspace settings document (settings)."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryDoc" },
+      "description": "Owner-scoped persistent memory items."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskDoc" },
+      "description": "Owner-scoped tasks and IST reminders."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/NoteDoc" },
+      "description": "Owner-scoped notes."
+    },
+    "/users/{userId}/routines/{routineId}": {
+      "schema": { "$ref": "#/entities/RoutineDoc" },
+      "description": "Owner-scoped automation routines."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/SessionDoc" },
+      "description": "Owner-scoped sanitized chat sessions."
+    }
+  }
+}
