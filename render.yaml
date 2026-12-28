@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: project-jarvis
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/auth/status
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_PASSCODE
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      # Optional: uncomment only if you configure free-tier Groq runtime fallback
+      # - key: GROQ_API_KEY
+      #   sync: false
