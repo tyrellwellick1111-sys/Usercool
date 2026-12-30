@@ -5,7 +5,8 @@ export type AgentId =
   | 'architect'
   | 'planner'
   | 'writer'
-  | 'curator';
+  | 'curator'
+  | 'exam_prep';
 
 export type RoutingCategory =
   | 'Chat'
@@ -140,6 +141,18 @@ export interface GroundingSource {
 
 export type LibraryDocKind = 'note' | 'pdf' | 'text';
 
+export type ExamCourse = 'BA' | 'Veterinary AHDP';
+
+export type ExamMaterialType = 'syllabus' | 'notes' | 'question_paper';
+
+export type ExamPrepMode =
+  | 'explain_hinglish'
+  | 'short_answer'
+  | 'long_answer'
+  | 'mcq_quiz'
+  | 'revision_notes'
+  | 'study_plan';
+
 export interface LibraryChunk {
   id: string;
   documentId: string;
@@ -160,6 +173,10 @@ export interface LibraryDocument {
   chunkCount: number;
   embeddingModel?: string | null;
   tags: string[];
+  examCourse?: ExamCourse;
+  examYear?: string;
+  examSubject?: string;
+  examMaterialType?: ExamMaterialType;
   createdAt: string;
   updatedAt: string;
 }
@@ -352,6 +369,7 @@ export interface VoiceSettings {
   recognitionLang?: VoiceLanguage;
   autoSendVoice: boolean;
   autoSendVoiceUserSelected?: boolean;
+  silenceWaitSec?: number;
   handsFreeMode: boolean;
   speechRate: number;
   speechPitch?: number;

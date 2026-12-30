@@ -1,8 +1,144 @@
 import type { VoiceLanguage, VoiceStyle } from './types.ts';
 
-export const VOICE_SILENCE_TIMEOUT_MS = 4000;
+export const VOICE_SILENCE_WAIT_MIN_SEC = 2;
+export const VOICE_SILENCE_WAIT_MAX_SEC = 8;
+export const VOICE_SILENCE_WAIT_DEFAULT_SEC = 3;
+export const VOICE_SILENCE_TIMEOUT_MS = VOICE_SILENCE_WAIT_DEFAULT_SEC * 1000;
 export const VOICE_CANCEL_WINDOW_MS = 1000;
 export const MIN_VOICE_TRANSCRIPT_CHARS = 2;
+export const MAX_RECOGNITION_SILENT_RESTARTS = 30;
+export const MAX_IDLE_MIC_LISTEN_MS = 60_000;
+
+export function clampVoiceSilenceWaitSec(
+  raw: unknown,
+  fallback = VOICE_SILENCE_WAIT_DEFAULT_SEC
+): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(
+    VOICE_SILENCE_WAIT_MAX_SEC,
+    Math.max(VOICE_SILENCE_WAIT_MIN_SEC, Math.round(num))
+  );
+}
+
+export function getVoiceSilenceTimeoutMs(rawSec?: unknown): number {
+  return clampVoiceSilenceWaitSec(rawSec, VOICE_SILENCE_WAIT_DEFAULT_SEC) * 1000;
+}
+
+function normalizeWordForCompare(word: string): string {
+  return word
+    .toLowerCase()
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+}
+
+/**
+ * Merges a previously committed speech transcript with the text from a new/restarted
+ * SpeechRecognition instance without duplicating overlapping or re-emitted words.
+ */
+export function mergeSpeechTranscriptSegments(
+  committedPrefix: string,
+  nextSegment: string
+): string {
+  const base = committedPrefix.replace(/\s+/g, ' ').trim();
+  const next = nextSegment.replace(/\s+/g, ' ').trim();
+  if (!base) return next;
+  if (!next) return base;
+
+  const baseWords = base.split(' ');
+  const nextWords = next.split(' ');
+  const baseNorm = baseWords.map(normalizeWordForCompare);
+  const nextNorm = nextWords.map(normalizeWordForCompare);
+
+  const baseNormClean = baseNorm.filter(Boolean);
+  const nextNormClean = nextNorm.filter(Boolean);
+  if (nextNormClean.length === 0) return base;
+  if (baseNormClean.length === 0) return next;
+
+  const baseKey = baseNormClean.join(' ');
+  const nextKey = nextNormClean.join(' ');
+
+  // Exact repeat or duplicate phrase emitted on restart
+  if (baseKey === nextKey || baseKey.endsWith(nextKey)) {
+    return base;
+  }
+
+  // Cumulative result emitted by browser containing the entire base text + new words
+  if (nextKey.startsWith(baseKey)) {
+    return next;
+  }
+
+  // Suffix-of-base / prefix-of-next word overlap check (e.g. Android Chrome repeats last 1-4 words)
+  const maxOverlap = Math.min(baseNorm.length, nextNorm.length, 24);
+  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+    let matches = true;
+    for (let i = 0; i < overlap; i++) {
+      const b = baseNorm[baseNorm.length - overlap + i];
+      const n = nextNorm[i];
+      if (!b || !n || b !== n) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      const tail = nextWords.slice(overlap);
+      return tail.length > 0 ? `${base} ${tail.join(' ')}` : base;
+    }
+  }
+
+  return `${base} ${next}`;
+}
+
+export function shouldSilentlyRestartRecognition(params: {
+  sessionStopped: boolean;
+  suppressRestart: boolean;
+  finishedBySilence: boolean;
+  manualSendRequested: boolean;
+  fallbackTriggered: boolean;
+  hasTranscript: boolean;
+  silenceTimerActive: boolean;
+  restartCount: number;
+  elapsedSinceActivityMs: number;
+  errorCode?: string;
+}): boolean {
+  const {
+    sessionStopped,
+    suppressRestart,
+    finishedBySilence,
+    manualSendRequested,
+    fallbackTriggered,
+    hasTranscript,
+    silenceTimerActive,
+    restartCount,
+    elapsedSinceActivityMs,
+    errorCode,
+  } = params;
+
+  if (
+    sessionStopped ||
+    suppressRestart ||
+    finishedBySilence ||
+    manualSendRequested ||
+    fallbackTriggered
+  ) {
+    return false;
+  }
+
+  // Only tolerate benign early-stop/no-speech errors; bail on permission/hardware/network failures
+  if (errorCode && errorCode !== 'no-speech' && errorCode !== 'aborted') {
+    return false;
+  }
+
+  if (restartCount >= MAX_RECOGNITION_SILENT_RESTARTS) {
+    return false;
+  }
+
+  if (hasTranscript && silenceTimerActive) {
+    return true;
+  }
+
+  // Even before the first word, keep listening quietly up to MAX_IDLE_MIC_LISTEN_MS
+  return elapsedSinceActivityMs < MAX_IDLE_MIC_LISTEN_MS;
+}
 
 export type VoiceEngineState =
   | 'idle'
@@ -157,6 +293,7 @@ export const DEFAULT_VOICE_SETTINGS = {
   recognitionLang: 'bilingual' as const,
   autoSendVoice: true,
   autoSendVoiceUserSelected: false,
+  silenceWaitSec: VOICE_SILENCE_WAIT_DEFAULT_SEC,
   handsFreeMode: false,
   speechRate: 1.0,
   speechPitch: 1.0,

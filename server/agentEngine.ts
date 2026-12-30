@@ -35,6 +35,7 @@ import {
   extractSafeErrorTelemetry,
   extractUrlsFromPrompt,
   findExactTaskMatch,
+  getResearchDepthConfig,
   hasDuplicateMemoryTitle,
   isSearchGroundingQuotaError,
   isSimpleChatPrompt,
@@ -86,6 +87,13 @@ import {
   shouldQueryLibraryForPrompt,
   TOP_LIBRARY_CHUNKS,
 } from '../src/shared/libraryUtils.ts';
+import {
+  buildExamPrepSystemDirective,
+  detectExamPrepMode,
+  extractExamFilterFromPrompt,
+  filterChunksForExamContext,
+  formatLibraryDocCitationLabel,
+} from '../src/shared/examPrepUtils.ts';
 import {
   buildExpiredFileNotice,
   classifyUploadOrGeminiFileError,
@@ -553,14 +561,30 @@ function buildFastPathSystemInstruction(params: {
   voiceStyle?: VoiceStyle;
   privateMode?: boolean;
   topicAnchor?: { anchor: string; isFollowUp: boolean } | null;
+  researchMode?: ResearchMode;
+  applyResearchDepth?: boolean;
 }): string {
-  const { agent, recalledMemories, voiceStyle, privateMode, topicAnchor } = params;
+  const {
+    agent,
+    recalledMemories,
+    voiceStyle,
+    privateMode,
+    topicAnchor,
+    researchMode = 'quick',
+    applyResearchDepth = false,
+  } = params;
   const personaBlock = buildVoiceStylePersonaInstruction(voiceStyle);
   const lines = [
     `You are ${agent.name} inside PROJECT JARVIS, a fast, helpful personal AI assistant.`,
     ...(personaBlock ? [personaBlock] : []),
     `Keep replies clear, accurate, concise, and natural to read or speak aloud.`,
   ];
+  if (applyResearchDepth) {
+    const depth = getResearchDepthConfig(researchMode);
+    lines.push(
+      `RESEARCH MODE (${researchMode.toUpperCase()}): ${depth.depthInstruction}`
+    );
+  }
   if (topicAnchor?.isFollowUp) {
     lines.push(
       `Stay on the current topic ("${topicAnchor.anchor}"). Answer the follow-up directly in context without switching topics.`
@@ -606,6 +630,8 @@ function buildSystemInstruction(params: {
   libraryChunksSelected?: RankedLibraryChunk[];
   libraryDocumentCount?: number;
   libraryNoMatchFound?: boolean;
+  libraryDocuments?: LibraryDocument[];
+  examPrepDirective?: string | null;
   topicAnchor?: { anchor: string; isFollowUp: boolean } | null;
 }): string {
   const {
@@ -634,6 +660,8 @@ function buildSystemInstruction(params: {
     libraryChunksSelected = [],
     libraryDocumentCount = 0,
     libraryNoMatchFound = false,
+    libraryDocuments = [],
+    examPrepDirective = null,
     topicAnchor = null,
   } = params;
 
@@ -719,8 +747,8 @@ function buildSystemInstruction(params: {
     ...(allowSearch
       ? [
           researchMode === 'deep'
-            ? `- RESEARCH MODE (DEEP): Break the question into 2 to 4 distinct searches using run_web_search (suggested starting angles: ${suggestedSearchQueries.map((q) => `"${q}"`).join(', ') || 'multiple focused angles'}), inspect the grounded results, then answer with a short summary plus a Sources list (title and URL).`
-            : `- RESEARCH MODE (QUICK): Perform 1 fast Google Search grounding lookup and answer with a short summary plus a Sources list (title and URL).`,
+            ? `- RESEARCH MODE (DEEP): Break the question into 2 to 4 distinct searches using run_web_search (suggested starting angles: ${suggestedSearchQueries.map((q) => `"${q}"`).join(', ') || 'multiple focused angles'}), inspect and compare the grounded results, then ${getResearchDepthConfig('deep').depthInstruction} End with a Sources list (title and URL).`
+            : `- RESEARCH MODE (QUICK): Perform 1 fast Google Search grounding lookup, then ${getResearchDepthConfig('quick').depthInstruction} End with a compact Sources list (title and URL).`,
           `- SOURCE HONESTY RULE: NEVER invent or guess URLs or sources. Cite only real sources returned by search grounding. If sources conflict, state the conflict clearly. If nothing reliable is found, say so plainly.`,
           ...(!allowResearchMemoryWrites && !allowResearchTaskWrites
             ? [
@@ -728,7 +756,11 @@ function buildSystemInstruction(params: {
               ]
             : []),
         ]
-      : []),
+      : agent.id === 'research'
+        ? [
+            `- RESEARCH MODE (${researchMode.toUpperCase()}): ${getResearchDepthConfig(researchMode).depthInstruction}`,
+          ]
+        : []),
     ...(agent.id === 'architect' || agent.id === 'coding'
       ? [
           `- CODING AGENT GUIDELINES: Write, explain, review, and debug code accurately from user messages and attached code files (<untrusted_attachment kind="code">).`,
@@ -742,6 +774,7 @@ function buildSystemInstruction(params: {
             : `- CODING CONCISENESS: Keep explanations concise and to the point unless the user asks for details.`,
         ]
       : []),
+    ...(examPrepDirective ? ['', examPrepDirective, ''] : []),
     `- Do not fabricate tool executions; every tool response includes a verification object—report only verified outcomes.`,
     ``,
     `Persistent Memory Context (recalled for this turn):`,
@@ -767,13 +800,17 @@ function buildSystemInstruction(params: {
   }
 
   if (libraryChunksSelected.length > 0) {
+    const docById = new Map(libraryDocuments.map((d) => [d.id, d]));
     lines.push(
       '',
       `Personal Library Reference (ONLY top ${libraryChunksSelected.length} relevant chunks — NEVER invent Library content):`,
-      ...libraryChunksSelected.slice(0, TOP_LIBRARY_CHUNKS).map(
-        ({ chunk, score }) =>
-          `- [File: "${chunk.documentTitle}" | Section: "${chunk.sectionTitle}" | Chunk #${chunk.chunkIndex + 1} | Score: ${score}]\n  ${chunk.text}`
-      ),
+      ...libraryChunksSelected.slice(0, TOP_LIBRARY_CHUNKS).map(({ chunk, score }) => {
+        const parentDoc = docById.get(chunk.documentId);
+        const fileLabel = parentDoc
+          ? formatLibraryDocCitationLabel(parentDoc)
+          : chunk.documentTitle;
+        return `- [File: "${fileLabel}" | Section: "${chunk.sectionTitle}" | Chunk #${chunk.chunkIndex + 1} | Score: ${score}]\n  ${chunk.text}`;
+      }),
       `PERSONAL LIBRARY RULE: Answer using the retrieved Personal Library chunks above and cite the exact File and Section they came from. If those chunks do not answer the user's question, state plainly that your Personal Library does not contain that answer.`
     );
   } else if (libraryNoMatchFound) {
@@ -1129,10 +1166,15 @@ export async function runAgentTurn(params: {
     context.recalledMemories = Array.from(merged.values()).slice(0, 8);
   }
 
+  const isExamPrepTurn = agent.id === 'exam_prep';
+  const examFilter = isExamPrepTurn ? extractExamFilterFromPrompt(prompt) : {};
+  const examPrepMode = isExamPrepTurn ? detectExamPrepMode(prompt) : 'explain_hinglish';
+
   const explicitLibraryRequested = isExplicitLibraryQuery(prompt);
   const libraryRequested =
     delegationDepth === 0 &&
-    (explicitLibraryRequested ||
+    (isExamPrepTurn ||
+      explicitLibraryRequested ||
       shouldQueryLibraryForPrompt({
         prompt,
         documents: libraryDocuments,
@@ -1143,14 +1185,19 @@ export async function runAgentTurn(params: {
   let topLibraryRanked: RankedLibraryChunk[] = [];
   let initialLibraryCitations: LibraryCitation[] = [];
   if (libraryRequested && libraryDocuments.length > 0 && libraryChunks.length > 0) {
-    const libSearch = await searchLibraryHybrid({
-      query: prompt,
-      chunks: libraryChunks,
-      geminiClient,
-      topK: TOP_LIBRARY_CHUNKS,
-    });
-    topLibraryRanked = libSearch.ranked.slice(0, TOP_LIBRARY_CHUNKS);
-    initialLibraryCitations = libSearch.citations.slice(0, TOP_LIBRARY_CHUNKS);
+    const candidateChunks = isExamPrepTurn
+      ? filterChunksForExamContext(libraryChunks, libraryDocuments, examFilter)
+      : libraryChunks;
+    if (candidateChunks.length > 0) {
+      const libSearch = await searchLibraryHybrid({
+        query: prompt,
+        chunks: candidateChunks,
+        geminiClient,
+        topK: TOP_LIBRARY_CHUNKS,
+      });
+      topLibraryRanked = libSearch.ranked.slice(0, TOP_LIBRARY_CHUNKS);
+      initialLibraryCitations = libSearch.citations.slice(0, TOP_LIBRARY_CHUNKS);
+    }
   }
   const libraryNoMatchFound =
     libraryRequested &&
@@ -1247,6 +1294,7 @@ export async function runAgentTurn(params: {
         allowSearch,
         delegationDepth,
         liteMode,
+        researchMode,
       });
   const attemptedModels: string[] = [];
 
@@ -1339,6 +1387,19 @@ export async function runAgentTurn(params: {
     activeAttachmentName: fileAttachment?.name ?? activeSessionFileRef?.name ?? imageAttachment?.name,
     noteTitles: context.relevantNotes.map((n) => n.title),
   });
+  const examPrepDirective = isExamPrepTurn
+    ? buildExamPrepSystemDirective({
+        mode: examPrepMode,
+        matchedDocsCount: topLibraryRanked.length,
+        liveSearchAvailable: Boolean(groundingActive || (allowSearch && tavilyConfiguredFn())),
+        filter: examFilter,
+        totalLibraryDocsCount: libraryDocuments.length,
+      })
+    : null;
+  const applyFastPathResearchDepth =
+    fastPath &&
+    researchMode === 'deep' &&
+    shouldGenerateFollowUps({ prompt, enabled: true });
   const baseSystemInstruction = fastPath
     ? buildFastPathSystemInstruction({
         agent,
@@ -1346,6 +1407,8 @@ export async function runAgentTurn(params: {
         voiceStyle,
         privateMode,
         topicAnchor,
+        researchMode,
+        applyResearchDepth: applyFastPathResearchDepth,
       })
     : buildSystemInstruction({
         agent,
@@ -1371,6 +1434,8 @@ export async function runAgentTurn(params: {
         codingDetailedRequested: userAskedForDetailedExplanation(prompt),
         codingExecutionRequested: userAskedToRunCode(prompt),
         libraryChunksSelected: topLibraryRanked,
+        libraryDocuments,
+        examPrepDirective,
         topicAnchor,
         libraryDocumentCount: libraryDocuments.length,
         libraryNoMatchFound,
@@ -1514,20 +1579,32 @@ export async function runAgentTurn(params: {
       : allowSearch
         ? `${systemInstruction}\n- LIVE WEB SEARCH UNAVAILABLE: ${LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE} Answer directly from general knowledge where helpful, state clearly that this answer is not from live sources and may be out of date, and NEVER invent or include URLs, web links, or a Sources list.`
         : systemInstruction;
+    const researchDepthActive =
+      agent.id === 'research' || allowSearch || applyFastPathResearchDepth;
+    const researchDepthConfig = researchDepthActive
+      ? getResearchDepthConfig(researchMode, { liteMode })
+      : null;
+
     // gemini-3.5-flash-lite supports ThinkingLevel.MINIMAL (no thinking overhead);
     // gemini-4-hydrogen requires at least ThinkingLevel.LOW.
+    // Use MEDIUM thinking for Research Deep on gemini-4-hydrogen when Lite mode is OFF.
     const activeThinkingLevel =
       modelName === 'gemini-3.5-flash-lite'
         ? ThinkingLevel.MINIMAL
         : agent.id === 'architect'
           ? mapThinkingLevel(agent.thinkingLevel)
-          : ThinkingLevel.LOW;
+          : agent.id === 'research' && researchMode === 'deep' && !liteMode
+            ? ThinkingLevel.MEDIUM
+            : ThinkingLevel.LOW;
 
     const requestConfig: Record<string, unknown> = {
       systemInstruction: activeInstruction,
       thinkingConfig: {
         thinkingLevel: activeThinkingLevel,
       },
+      ...(researchDepthConfig
+        ? { maxOutputTokens: researchDepthConfig.maxOutputTokens }
+        : {}),
       ...(activeTools && activeTools.length > 0 ? { tools: activeTools } : {}),
       ...(withSearch
         ? { toolConfig: { includeServerSideToolInvocations: true } }

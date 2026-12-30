@@ -26,6 +26,7 @@ import { computeWorkspaceStats } from '../shared/jarvisLogic';
 import {
   clampSpeechPitch,
   clampSpeechRate,
+  clampVoiceSilenceWaitSec,
   classifyVoiceGender,
   filterHindiAndEnglishVoices,
   getVoiceStyleDefaults,
@@ -34,6 +35,9 @@ import {
   MISSING_MALE_HINDI_VOICE_MESSAGE,
   normalizeVoiceStyle,
   pickSpeechSynthesisVoice,
+  VOICE_SILENCE_WAIT_DEFAULT_SEC,
+  VOICE_SILENCE_WAIT_MAX_SEC,
+  VOICE_SILENCE_WAIT_MIN_SEC,
 } from '../shared/voiceUtils';
 import {
   formatIstTime24To12,
@@ -349,6 +353,50 @@ export function SettingsView({
                   onChange={(e) =>
                     void onUpdateVoiceSettings({
                       speechRate: clampSpeechRate(Number(e.target.value), quickRate),
+                    })
+                  }
+                  className="w-full accent-blue-600 cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <label
+                  htmlFor="quick-silence-wait"
+                  className="font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Mic Wait After Silence
+                </label>
+                <span
+                  data-testid="quick-silence-wait-value"
+                  className="font-mono tabular-nums text-slate-900 dark:text-white"
+                >
+                  {clampVoiceSilenceWaitSec(
+                    voiceSettings.silenceWaitSec,
+                    VOICE_SILENCE_WAIT_DEFAULT_SEC
+                  )}
+                  s
+                </span>
+              </div>
+              <div className="min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] flex items-center">
+                <input
+                  id="quick-silence-wait"
+                  aria-label="Mic wait time after silence (seconds)"
+                  type="range"
+                  min={VOICE_SILENCE_WAIT_MIN_SEC}
+                  max={VOICE_SILENCE_WAIT_MAX_SEC}
+                  step="1"
+                  value={clampVoiceSilenceWaitSec(
+                    voiceSettings.silenceWaitSec,
+                    VOICE_SILENCE_WAIT_DEFAULT_SEC
+                  )}
+                  onChange={(e) =>
+                    void onUpdateVoiceSettings({
+                      silenceWaitSec: clampVoiceSilenceWaitSec(
+                        Number(e.target.value),
+                        VOICE_SILENCE_WAIT_DEFAULT_SEC
+                      ),
                     })
                   }
                   className="w-full accent-blue-600 cursor-pointer"
@@ -1551,6 +1599,53 @@ export function SettingsView({
                     <span>0.70x (Slow)</span>
                     <span>1.00x</span>
                     <span>1.50x (Fast)</span>
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0E131D] space-y-2 sm:col-span-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <label
+                      htmlFor="settings-silence-wait"
+                      className="font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      Mic Wait Time After Silence
+                    </label>
+                    <span
+                      data-testid="settings-silence-wait-value"
+                      className="font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                    >
+                      {clampVoiceSilenceWaitSec(
+                        voiceSettings.silenceWaitSec,
+                        VOICE_SILENCE_WAIT_DEFAULT_SEC
+                      )}{' '}
+                      seconds
+                    </span>
+                  </div>
+                  <input
+                    id="settings-silence-wait"
+                    aria-label="Mic wait time after silence"
+                    type="range"
+                    min={VOICE_SILENCE_WAIT_MIN_SEC}
+                    max={VOICE_SILENCE_WAIT_MAX_SEC}
+                    step="1"
+                    value={clampVoiceSilenceWaitSec(
+                      voiceSettings.silenceWaitSec,
+                      VOICE_SILENCE_WAIT_DEFAULT_SEC
+                    )}
+                    onChange={(e) =>
+                      void onUpdateVoiceSettings({
+                        silenceWaitSec: clampVoiceSilenceWaitSec(
+                          Number(e.target.value),
+                          VOICE_SILENCE_WAIT_DEFAULT_SEC
+                        ),
+                      })
+                    }
+                    className="w-full accent-blue-600 cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[11px] font-mono text-slate-500">
+                    <span>2s (Fast)</span>
+                    <span>3s (Default)</span>
+                    <span>8s (Long pause)</span>
                   </div>
                 </div>
               </div>

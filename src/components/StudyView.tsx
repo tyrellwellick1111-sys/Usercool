@@ -31,7 +31,14 @@ import {
   formatStudyPackAsMarkdown,
   scoreStudyQuizAttempt,
 } from '../shared/studyUtils';
+import {
+  EXAM_COURSES,
+  EXAM_MATERIAL_TYPES,
+  EXAM_YEARS,
+} from '../shared/examPrepUtils';
 import type {
+  ExamCourse,
+  ExamMaterialType,
   FileAttachment,
   LibraryDocKind,
   MemoryCategory,
@@ -72,7 +79,12 @@ interface StudyViewProps {
     title: string;
     textContent: string;
     tags: string[];
+    examCourse?: ExamCourse;
+    examYear?: string;
+    examSubject?: string;
+    examMaterialType?: ExamMaterialType;
   }) => Promise<AddLibraryDocResponse>;
+  onOpenExamPrep?: () => void;
   onSaveToNotes: (payload: {
     title: string;
     content: string;
@@ -98,6 +110,7 @@ export function StudyView({
   onGenerateStudyPack,
   onSetStudyPack,
   onSaveToLibrary,
+  onOpenExamPrep,
   onSaveToNotes,
   onSaveToMemory,
 }: StudyViewProps) {
@@ -121,6 +134,10 @@ export function StudyView({
   const [cardFlipped, setCardFlipped] = useState(false);
   const [showAllCards, setShowAllCards] = useState(false);
   const [cardOrder, setCardOrder] = useState<number[]>([]);
+  const [examCourse, setExamCourse] = useState<ExamCourse | ''>('');
+  const [examYear, setExamYear] = useState('');
+  const [examSubject, setExamSubject] = useState('');
+  const [examMaterialType, setExamMaterialType] = useState<ExamMaterialType | ''>('notes');
 
   const orderedFlashcards = useMemo(() => {
     if (!studyPack) return [];
@@ -265,6 +282,10 @@ export function StudyView({
       title: `Study: ${studyPack.title}`.slice(0, 120),
       textContent: formatStudyPackAsMarkdown(studyPack),
       tags: ['study', 'quiz', 'flashcards'],
+      ...(examCourse ? { examCourse } : {}),
+      ...(examYear ? { examYear } : {}),
+      ...(examSubject.trim() ? { examSubject: examSubject.trim() } : {}),
+      ...(examMaterialType ? { examMaterialType } : {}),
     });
     setSavingTarget(null);
     if (res.ok) {
@@ -623,6 +644,56 @@ export function StudyView({
                   )}
                 </div>
 
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <select
+                    aria-label="Exam course for study pack"
+                    value={examCourse}
+                    onChange={(e) => setExamCourse(e.target.value as ExamCourse | '')}
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="">Course (Optional)</option>
+                    {EXAM_COURSES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Exam year for study pack"
+                    value={examYear}
+                    onChange={(e) => setExamYear(e.target.value)}
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="">Year (Optional)</option>
+                    {EXAM_YEARS.map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    aria-label="Exam subject for study pack"
+                    value={examSubject}
+                    onChange={(e) => setExamSubject(e.target.value)}
+                    maxLength={60}
+                    placeholder="Subject..."
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-800 dark:text-slate-100"
+                  />
+                  <select
+                    aria-label="Material type for study pack"
+                    value={examMaterialType}
+                    onChange={(e) => setExamMaterialType(e.target.value as ExamMaterialType | '')}
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-800 dark:text-slate-100"
+                  >
+                    {EXAM_MATERIAL_TYPES.map((t) => (
+                      <option key={t.value} value={t.value}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -636,6 +707,17 @@ export function StudyView({
                       {savingTarget === 'library' ? 'Saving...' : 'Save to Library'}
                     </span>
                   </button>
+
+                  {onOpenExamPrep && (
+                    <button
+                      type="button"
+                      onClick={onOpenExamPrep}
+                      className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 text-xs font-medium text-blue-700 dark:text-blue-300 inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <GraduationCap className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Open Exam Prep Chat</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"

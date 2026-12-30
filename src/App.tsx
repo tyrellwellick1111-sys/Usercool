@@ -1569,6 +1569,10 @@ export default function App() {
       fileName?: string;
       sizeBytes?: number;
       tags?: string[];
+      examCourse?: 'BA' | 'Veterinary AHDP';
+      examYear?: string;
+      examSubject?: string;
+      examMaterialType?: 'syllabus' | 'notes' | 'question_paper';
       allowSensitive?: boolean;
     }): Promise<AddLibraryDocResponse> => {
       if (privateMode) {
@@ -3719,6 +3723,10 @@ export default function App() {
             onGenerateStudyPack={handleGenerateStudyPack}
             onSetStudyPack={setStudyPack}
             onSaveToLibrary={(payload) => handleAddLibraryDocument(payload)}
+            onOpenExamPrep={() => {
+              void handleSelectAgent('exam_prep');
+              setActiveTab('command');
+            }}
             onSaveToNotes={(payload) => handleCreateNote(payload)}
             onSaveToMemory={(payload) => handleCreateMemory(payload)}
           />
@@ -3750,7 +3758,10 @@ export default function App() {
             onDeleteDocument={handleDeleteLibraryDocument}
             onSearchLibrary={handleSearchLibrary}
             onFetchChunks={handleFetchLibraryChunks}
-            onAskInChat={(starter) => {
+            onAskInChat={(starter, agentId) => {
+              if (agentId) {
+                void handleSelectAgent(agentId);
+              }
               setPendingComposerDraft(starter);
               setActiveTab('command');
             }}

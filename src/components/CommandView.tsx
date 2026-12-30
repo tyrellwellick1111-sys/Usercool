@@ -38,6 +38,7 @@ import type {
   ToolVerificationStatus,
   VoiceSettings,
 } from '../shared/types';
+import { EXAM_PREP_MODES } from '../shared/examPrepUtils';
 import { routingCategoryFromAgentId } from '../shared/jarvisLogic';
 import {
   formatRemainingFileLifetime,
@@ -148,7 +149,7 @@ interface CommandViewProps {
   onToggleTheme: () => void;
   onToggleTaskStatus: (task: TaskItem) => void;
   onNavigateTab: (
-    tab: 'memory' | 'library' | 'tasks' | 'agents' | 'settings' | 'health'
+    tab: 'study' | 'memory' | 'library' | 'tasks' | 'agents' | 'settings' | 'health'
   ) => void;
   onDismissWarning: () => void;
   onDismissError: () => void;
@@ -654,6 +655,45 @@ export function CommandView({
               ))}
             </div>
           </div>
+
+          {selectedAgentId === 'exam_prep' && (
+            <div
+              data-testid="exam-prep-mode-bar"
+              className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/70 dark:border-slate-800/70"
+            >
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-1">
+                BA / AHDP Modes:
+              </span>
+              {EXAM_PREP_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  title={m.label}
+                  onClick={() => {
+                    composerRef.current?.setText(m.starter);
+                    composerRef.current?.focus();
+                  }}
+                  className="min-h-[30px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#121822] hover:border-blue-500/60 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+                >
+                  {m.shortLabel}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => onNavigateTab('library')}
+                className="min-h-[30px] px-2.5 py-1 rounded-lg border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 text-[11px] font-medium text-blue-700 dark:text-blue-300 whitespace-nowrap ml-auto"
+              >
+                Upload Material
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('study')}
+                className="min-h-[30px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121822] hover:border-blue-500/60 text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+              >
+                Open Study
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Scrollable Conversation Stream */}

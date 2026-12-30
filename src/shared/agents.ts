@@ -97,10 +97,27 @@ export const DEFAULT_AGENTS: AgentConfig[] = [
     runCount: 2,
     lastRunAt: null,
   },
+  {
+    id: 'exam_prep',
+    name: 'Exam Prep',
+    role: 'BA & Veterinary AHDP Tutor',
+    description:
+      'Prepares BA and Veterinary AHDP students using uploaded Library syllabus, notes, and old question papers first, plus Study quizzes/flashcards. Modes: Hinglish explanation, short/long answers, MCQ quiz, revision notes, and study plan.',
+    model: 'gemini-3.5-flash-lite',
+    thinkingLevel: 'LOW',
+    enableSearchGrounding: true,
+    enableMemoryTools: true,
+    enableTaskTools: false,
+    voiceName: 'Puck',
+    enabled: true,
+    runCount: 0,
+    lastRunAt: null,
+  },
 ];
 
 export function getAgentDisplayName(agentId: AgentId): string {
   if (agentId === 'coding') return 'Coding & Systems';
+  if (agentId === 'exam_prep') return 'Exam Prep';
   const found = DEFAULT_AGENTS.find((a) => a.id === agentId);
   return found ? found.name : 'Jarvis Core';
 }

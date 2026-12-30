@@ -209,6 +209,27 @@ const WRITER_KEYWORDS = [
   'announcement',
 ];
 
+const EXAM_PREP_KEYWORDS = [
+  'exam prep',
+  'ahdp',
+  'veterinary',
+  'animal husbandry',
+  'pashudhan',
+  'syllabus',
+  'old paper',
+  'question paper',
+  'previous year',
+  'pyq',
+  'revision notes',
+  'study plan',
+  'short answer',
+  'long answer',
+  'mcq',
+  'mock test',
+  'ba exam',
+  'exam date',
+];
+
 const AUTOMATION_KEYWORDS = [
   'automation',
   'automate',
@@ -301,6 +322,7 @@ export function classifyAgentIntent(
   const architectMatches = collectMatches(ARCHITECT_KEYWORDS);
   const writerMatches = collectMatches(WRITER_KEYWORDS);
   const researchMatches = collectMatches(RESEARCH_KEYWORDS);
+  const examPrepMatches = collectMatches(EXAM_PREP_KEYWORDS);
 
   // Explicit Automation / Routine commands win over generic Planner/Research overlap
   // (provided user isn't explicitly saving a memory preference like "remember my preference...")
@@ -328,6 +350,13 @@ export function classifyAgentIntent(
     reason: string;
     signals: string[];
   }> = [
+    {
+      id: 'exam_prep',
+      category: 'Chat',
+      score: examPrepMatches.length,
+      reason: 'Detected BA / Veterinary AHDP exam preparation intent',
+      signals: examPrepMatches,
+    },
     {
       id: 'curator',
       category: 'Memory',
@@ -818,6 +847,7 @@ export function selectModelForTurn(params: {
   delegationDepth: number;
   allowSearch: boolean;
   liteMode?: boolean;
+  researchMode?: ResearchMode;
 }): FreeTierModelId {
   const {
     agent,
@@ -827,6 +857,7 @@ export function selectModelForTurn(params: {
     delegationDepth,
     allowSearch,
     liteMode = false,
+    researchMode = 'quick',
   } = params;
   if (liteMode || fastPath) {
     return 'gemini-3.5-flash-lite';
@@ -837,7 +868,12 @@ export function selectModelForTurn(params: {
   if (agent.id === 'architect' || agent.id === 'coding') {
     return 'gemini-4-hydrogen';
   }
-  if (agent.id === 'research' && allowSearch) {
+  if (agent.id === 'research') {
+    return researchMode === 'deep'
+      ? 'gemini-4-hydrogen'
+      : 'gemini-3.5-flash-lite';
+  }
+  if (allowSearch && researchMode === 'deep') {
     return 'gemini-4-hydrogen';
   }
   const lower = prompt.toLowerCase();
@@ -2937,6 +2973,34 @@ export function extractPersonalMemoryCandidates(
 
 export function normalizeResearchMode(raw: unknown): ResearchMode {
   return raw === 'deep' ? 'deep' : 'quick';
+}
+
+export function getResearchDepthConfig(
+  mode: ResearchMode,
+  options?: { liteMode?: boolean }
+): {
+  mode: ResearchMode;
+  maxOutputTokens: number;
+  thinkingPreference: 'MINIMAL' | 'MEDIUM';
+  depthInstruction: string;
+} {
+  const liteMode = Boolean(options?.liteMode);
+  if (mode === 'deep') {
+    return {
+      mode: 'deep',
+      maxOutputTokens: liteMode ? 1200 : 2048,
+      thinkingPreference: liteMode ? 'MINIMAL' : 'MEDIUM',
+      depthInstruction:
+        'Give a detailed, well-structured answer with clear headings/sections (Overview, Key Details & Evidence, Nuances / Pros & Cons, and Takeaways). Go deeper than a short summary.',
+    };
+  }
+  return {
+    mode: 'quick',
+    maxOutputTokens: 420,
+    thinkingPreference: 'MINIMAL',
+    depthInstruction:
+      'Give a concise, direct answer strictly in 3 to 5 short lines. No long sections, no filler.',
+  };
 }
 
 export function isValidHttpUrl(uri: string): boolean {

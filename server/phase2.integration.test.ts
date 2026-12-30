@@ -316,6 +316,7 @@ test('Phase 2 Integration: reliable free-tier model fallback handles 429 quota e
     prompt: 'Summarize free-tier resilience.',
     history: [],
     workspace,
+    researchMode: 'deep',
     onDelta: (d) => {
       streamed += d;
     },
@@ -1514,4 +1515,144 @@ test('runAgentTurn with Lite mode ON uses gemini-3.5-flash-lite only and records
   assert.equal(snapAfter.totalCalls, 2);
   assert.equal(snapAfter.callsByModel['gemini-3.5-flash-lite'], 2);
   assert.equal(snapAfter.errors429Count, 1);
+});
+
+test('Research Quick vs Deep integration: distinct prompt depth, maxOutputTokens, thinkingLevel, and model selection (Lite mode respected)', async () => {
+  const baseWs = makeWorkspace();
+  const researchAgent = baseWs.agents.find((a) => a.id === 'research')!;
+  const orchestrator = baseWs.agents.find((a) => a.id === 'orchestrator')!;
+
+  interface CapturedReq {
+    model: string;
+    systemInstruction: string;
+    maxOutputTokens?: number;
+    thinkingLevel?: unknown;
+  }
+  const captured: CapturedReq[] = [];
+  const captureClient: GeminiClientLike = {
+    models: {
+      generateContent: async (params) => {
+        const cfg = params.config as
+          | {
+              systemInstruction?: string;
+              maxOutputTokens?: number;
+              thinkingConfig?: { thinkingLevel?: unknown };
+            }
+          | undefined;
+        captured.push({
+          model: String(params.model),
+          systemInstruction: String(cfg?.systemInstruction ?? ''),
+          maxOutputTokens: cfg?.maxOutputTokens,
+          thinkingLevel: cfg?.thinkingConfig?.thinkingLevel,
+        });
+        return makeTextResponse('Answer.');
+      },
+      generateContentStream: async () => {
+        throw new Error('Not streaming');
+      },
+    },
+  };
+
+  // 1. Research Quick (Lite OFF): fast model, MINIMAL thinking, 420 maxOutputTokens, 3-5 short lines
+  await runAgentTurn({
+    agent: researchAgent,
+    prompt: 'What is CRISPR gene editing?',
+    history: [],
+    workspace: baseWs,
+    researchMode: 'quick',
+    geminiClient: captureClient,
+    retryDelayMs: 0,
+  });
+
+  // 2. Research Deep (Lite OFF): stronger free model (gemini-4-hydrogen), MEDIUM thinking, 2048 maxOutputTokens, detailed sections
+  await runAgentTurn({
+    agent: researchAgent,
+    prompt: 'Explain CRISPR gene editing thoroughly',
+    history: [],
+    workspace: baseWs,
+    researchMode: 'deep',
+    geminiClient: captureClient,
+    retryDelayMs: 0,
+  });
+
+  // 3. Research Deep (Lite ON): stays on gemini-3.5-flash-lite, MINIMAL thinking, 1200 maxOutputTokens, still detailed
+  const liteWs = makeWorkspace({
+    securitySettings: {
+      ...baseWs.securitySettings,
+      liteMode: true,
+    },
+  });
+  await runAgentTurn({
+    agent: researchAgent,
+    prompt: 'Explain CRISPR gene editing thoroughly',
+    history: [],
+    workspace: liteWs,
+    researchMode: 'deep',
+    geminiClient: captureClient,
+    retryDelayMs: 0,
+  });
+
+  // 4. Research Deep with web grounding OFF: still applies Deep instruction and higher output limit
+  const noWebWs = makeWorkspace({
+    securitySettings: {
+      ...baseWs.securitySettings,
+      allowWebGrounding: false,
+      liteMode: false,
+    },
+  });
+  await runAgentTurn({
+    agent: researchAgent,
+    prompt: 'Explain CRISPR gene editing thoroughly',
+    history: [],
+    workspace: noWebWs,
+    researchMode: 'deep',
+    geminiClient: captureClient,
+    retryDelayMs: 0,
+  });
+
+  // 5. Auto/Orchestrator fastPath with Deep mode on a factual question still receives Deep depth instruction
+  await runAgentTurn({
+    agent: orchestrator,
+    prompt: 'Explain how quantum entanglement works',
+    history: [],
+    workspace: baseWs,
+    preferredAgentId: 'auto',
+    researchMode: 'deep',
+    geminiClient: captureClient,
+    retryDelayMs: 0,
+  });
+
+  assert.equal(captured.length, 5);
+
+  // Quick assertions
+  assert.equal(captured[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(captured[0].thinkingLevel, 'MINIMAL');
+  assert.equal(captured[0].maxOutputTokens, 420);
+  assert.equal(captured[0].systemInstruction.includes('RESEARCH MODE (QUICK)'), true);
+  assert.equal(captured[0].systemInstruction.includes('3 to 5 short lines'), true);
+
+  // Deep (Lite OFF) assertions
+  assert.equal(captured[1].model, 'gemini-4-hydrogen');
+  assert.equal(captured[1].thinkingLevel, 'MEDIUM');
+  assert.equal(captured[1].maxOutputTokens, 2048);
+  assert.equal(captured[1].systemInstruction.includes('RESEARCH MODE (DEEP)'), true);
+  assert.equal(captured[1].systemInstruction.includes('detailed, well-structured'), true);
+
+  // Deep (Lite ON) assertions
+  assert.equal(captured[2].model, 'gemini-3.5-flash-lite');
+  assert.equal(captured[2].thinkingLevel, 'MINIMAL');
+  assert.equal(captured[2].maxOutputTokens, 1200);
+  assert.equal(captured[2].systemInstruction.includes('detailed, well-structured'), true);
+
+  // Deep (allowWebGrounding OFF) assertions
+  assert.equal(captured[3].model, 'gemini-4-hydrogen');
+  assert.equal(captured[3].thinkingLevel, 'MEDIUM');
+  assert.equal(captured[3].maxOutputTokens, 2048);
+  assert.equal(captured[3].systemInstruction.includes('RESEARCH MODE (DEEP)'), true);
+  assert.equal(captured[3].systemInstruction.includes('detailed, well-structured'), true);
+
+  // Auto fastPath Deep assertions
+  assert.equal(captured[4].systemInstruction.includes('RESEARCH MODE (DEEP)'), true);
+  assert.equal(captured[4].systemInstruction.includes('detailed, well-structured'), true);
+  assert.equal(captured[4].maxOutputTokens, 2048);
 });

@@ -6,6 +6,7 @@ import {
   buildVoiceStylePersonaInstruction,
   clampSpeechPitch,
   clampSpeechRate,
+  clampVoiceSilenceWaitSec,
   classifyMicrophoneError,
   containsDevanagari,
   DEFAULT_VOICE_SETTINGS,
@@ -15,9 +16,13 @@ import {
   formatNoVoiceError,
   getInterSentencePauseMs,
   getIstTimePeriod,
+  getVoiceSilenceTimeoutMs,
   getVoiceStyleDefaults,
   hasMaleHindiVoice,
   isValidVoiceTranscript,
+  MAX_IDLE_MIC_LISTEN_MS,
+  MAX_RECOGNITION_SILENT_RESTARTS,
+  mergeSpeechTranscriptSegments,
   MISSING_MALE_HINDI_VOICE_MESSAGE,
   normalizeVoiceLanguage,
   normalizeVoiceStyle,
@@ -29,10 +34,14 @@ import {
   sanitizeTextForSpeech,
   shouldAutoSpeakReply,
   shouldRestartListeningAfterSpeech,
+  shouldSilentlyRestartRecognition,
   splitSpeechSentences,
   splitTextIntoSpeechChunks,
   VOICE_CANCEL_WINDOW_MS,
   VOICE_SILENCE_TIMEOUT_MS,
+  VOICE_SILENCE_WAIT_DEFAULT_SEC,
+  VOICE_SILENCE_WAIT_MAX_SEC,
+  VOICE_SILENCE_WAIT_MIN_SEC,
 } from './voiceUtils.ts';
 
 test('normalizeVoiceLanguage and resolveSpeechRecognitionLang handle Hindi and English options', () => {
@@ -201,7 +210,10 @@ test('shouldAutoSpeakReply speaks mic replies always and typed replies only when
 });
 
 test('auto-send silence timing constants, pending_send display status, noise filter, and hands-free guard behave accurately', () => {
-  assert.equal(VOICE_SILENCE_TIMEOUT_MS, 4000);
+  assert.equal(VOICE_SILENCE_TIMEOUT_MS, 3000);
+  assert.equal(VOICE_SILENCE_WAIT_DEFAULT_SEC, 3);
+  assert.equal(VOICE_SILENCE_WAIT_MIN_SEC, 2);
+  assert.equal(VOICE_SILENCE_WAIT_MAX_SEC, 8);
   assert.equal(VOICE_CANCEL_WINDOW_MS, 1000);
 
   assert.equal(
@@ -512,5 +524,105 @@ test('missing saved voice shows notice and falls back to another voice of the sa
     true
   );
 });
+
+test('silence wait time clamps strictly to 2-8 seconds with default 3 seconds', () => {
+  assert.equal(DEFAULT_VOICE_SETTINGS.silenceWaitSec, 3);
+  assert.equal(clampVoiceSilenceWaitSec(undefined), 3);
+  assert.equal(clampVoiceSilenceWaitSec('bad'), 3);
+  assert.equal(clampVoiceSilenceWaitSec(0), 2);
+  assert.equal(clampVoiceSilenceWaitSec(1), 2);
+  assert.equal(clampVoiceSilenceWaitSec(2), 2);
+  assert.equal(clampVoiceSilenceWaitSec(3.4), 3);
+  assert.equal(clampVoiceSilenceWaitSec(5.6), 6);
+  assert.equal(clampVoiceSilenceWaitSec(8), 8);
+  assert.equal(clampVoiceSilenceWaitSec(12), 8);
+
+  assert.equal(getVoiceSilenceTimeoutMs(undefined), 3000);
+  assert.equal(getVoiceSilenceTimeoutMs(2), 2000);
+  assert.equal(getVoiceSilenceTimeoutMs(5), 5000);
+  assert.equal(getVoiceSilenceTimeoutMs(20), 8000);
+});
+
+test('mergeSpeechTranscriptSegments appends new speech and prevents duplicates across restarts', () => {
+  assert.equal(
+    mergeSpeechTranscriptSegments('hello bhai', 'kya haal hai'),
+    'hello bhai kya haal hai'
+  );
+  assert.equal(mergeSpeechTranscriptSegments('', 'first part'), 'first part');
+  assert.equal(mergeSpeechTranscriptSegments('first part', ''), 'first part');
+  assert.equal(
+    mergeSpeechTranscriptSegments('hello bhai', 'Hello bhai.'),
+    'hello bhai'
+  );
+  assert.equal(
+    mergeSpeechTranscriptSegments('jarvis open library', 'open library'),
+    'jarvis open library'
+  );
+  assert.equal(
+    mergeSpeechTranscriptSegments('hello bhai', 'hello bhai aaj kya padhna hai'),
+    'hello bhai aaj kya padhna hai'
+  );
+  assert.equal(
+    mergeSpeechTranscriptSegments('mujhe aaj subah', 'aaj subah exam ki taiyari karni hai'),
+    'mujhe aaj subah exam ki taiyari karni hai'
+  );
+  assert.equal(
+    mergeSpeechTranscriptSegments('आज मुझे पढ़ाई', 'पढ़ाई करनी है'),
+    'आज मुझे पढ़ाई करनी है'
+  );
+  assert.equal(
+    mergeSpeechTranscriptSegments('नमस्ते भाई', 'कैसे हो'),
+    'नमस्ते भाई कैसे हो'
+  );
+});
+
+test('shouldSilentlyRestartRecognition keeps listening on early stops and halts safely on stop/send/errors/limits', () => {
+  const base = {
+    sessionStopped: false,
+    suppressRestart: false,
+    finishedBySilence: false,
+    manualSendRequested: false,
+    fallbackTriggered: false,
+    hasTranscript: true,
+    silenceTimerActive: true,
+    restartCount: 0,
+    elapsedSinceActivityMs: 1200,
+  };
+
+  assert.equal(shouldSilentlyRestartRecognition(base), true);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, errorCode: 'no-speech' }), true);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, errorCode: 'aborted' }), true);
+  assert.equal(
+    shouldSilentlyRestartRecognition({
+      ...base,
+      hasTranscript: false,
+      silenceTimerActive: false,
+      elapsedSinceActivityMs: 5000,
+    }),
+    true
+  );
+
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, sessionStopped: true }), false);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, suppressRestart: true }), false);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, finishedBySilence: true }), false);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, manualSendRequested: true }), false);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, fallbackTriggered: true }), false);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, errorCode: 'not-allowed' }), false);
+  assert.equal(shouldSilentlyRestartRecognition({ ...base, errorCode: 'network' }), false);
+  assert.equal(
+    shouldSilentlyRestartRecognition({ ...base, restartCount: MAX_RECOGNITION_SILENT_RESTARTS }),
+    false
+  );
+  assert.equal(
+    shouldSilentlyRestartRecognition({
+      ...base,
+      hasTranscript: false,
+      silenceTimerActive: false,
+      elapsedSinceActivityMs: MAX_IDLE_MIC_LISTEN_MS + 1,
+    }),
+    false
+  );
+});
+
 
 

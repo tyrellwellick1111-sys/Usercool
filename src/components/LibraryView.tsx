@@ -16,7 +16,16 @@ import {
   classifyClientAttachmentFile,
   formatFileSize,
 } from '../shared/jarvisLogic';
+import {
+  EXAM_COURSES,
+  EXAM_MATERIAL_TYPES,
+  EXAM_YEARS,
+  filterLibraryDocumentsByExamMeta,
+  formatExamMetaBadge,
+} from '../shared/examPrepUtils';
 import type {
+  ExamCourse,
+  ExamMaterialType,
   LibraryChunk,
   LibraryCitation,
   LibraryDocKind,
@@ -71,6 +80,10 @@ interface LibraryViewProps {
     fileName?: string;
     sizeBytes?: number;
     tags?: string[];
+    examCourse?: ExamCourse;
+    examYear?: string;
+    examSubject?: string;
+    examMaterialType?: ExamMaterialType;
     allowSensitive?: boolean;
   }) => Promise<AddLibraryDocResponse>;
   onDeleteDocument: (id: string) => Promise<{ ok: boolean; error?: string }>;
@@ -82,7 +95,7 @@ interface LibraryViewProps {
     results?: LibrarySearchMatch[];
   }>;
   onFetchChunks: (docId: string) => Promise<Array<Omit<LibraryChunk, 'embedding'>> | null>;
-  onAskInChat: (promptStarter: string) => void;
+  onAskInChat: (promptStarter: string, agentId?: 'exam_prep') => void;
 }
 
 function formatShortDate(iso: string): string {
@@ -140,6 +153,36 @@ export function LibraryView({
   const [loadingChunksId, setLoadingChunksId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Optional Exam Prep metadata for organizing BA & Veterinary AHDP uploads separately
+  const [examCourse, setExamCourse] = useState<ExamCourse | ''>('');
+  const [examYear, setExamYear] = useState<string>('');
+  const [examSubject, setExamSubject] = useState<string>('');
+  const [examMaterialType, setExamMaterialType] = useState<ExamMaterialType | ''>('');
+
+  // Library list filters by course, year, subject, and material type
+  const [filterCourse, setFilterCourse] = useState<ExamCourse | ''>('');
+  const [filterYear, setFilterYear] = useState<string>('');
+  const [filterType, setFilterType] = useState<ExamMaterialType | ''>('');
+  const [filterSubject, setFilterSubject] = useState<string>('');
+
+  const buildCurrentExamMeta = () => ({
+    ...(examCourse ? { examCourse } : {}),
+    ...(examYear.trim() ? { examYear: examYear.trim() } : {}),
+    ...(examSubject.trim() ? { examSubject: examSubject.trim() } : {}),
+    ...(examMaterialType ? { examMaterialType } : {}),
+  });
+
+  const visibleDocuments = filterLibraryDocumentsByExamMeta(documents, {
+    ...(filterCourse ? { examCourse: filterCourse } : {}),
+    ...(filterYear ? { examYear: filterYear } : {}),
+    ...(filterType ? { examMaterialType: filterType } : {}),
+    ...(filterSubject.trim() ? { examSubject: filterSubject.trim() } : {}),
+  });
+
+  const hasActiveExamFilter = Boolean(
+    filterCourse || filterYear || filterType || filterSubject.trim()
+  );
 
   const commitAddDocument = async (
     payload: Parameters<LibraryViewProps['onAddDocument']>[0]
@@ -203,6 +246,7 @@ export function LibraryView({
       title: cleanTitle,
       textContent: cleanText,
       tags,
+      ...buildCurrentExamMeta(),
     });
   };
 
@@ -228,6 +272,7 @@ export function LibraryView({
         mimeType: att.mimeType,
         sizeBytes: att.sizeBytes,
         tags: [att.kind === 'pdf' ? 'pdf' : att.kind],
+        ...buildCurrentExamMeta(),
       });
     },
     onError: (msg) => {
@@ -430,6 +475,87 @@ export function LibraryView({
             <div className="mt-1 font-display text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
               {formatFileSize(stats.totalBytes)}
             </div>
+          </div>
+        </div>
+
+        {/* Exam Prep Tagging for BA & Veterinary AHDP uploads */}
+        <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121822] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-medium text-slate-900 dark:text-white">
+                Exam Material Folder (Optional — applied to next upload or note)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Separate syllabus, notes, and old question papers by course (BA / Veterinary AHDP), year, and subject.
+              </p>
+            </div>
+            {(examCourse || examYear || examSubject || examMaterialType) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setExamCourse('');
+                  setExamYear('');
+                  setExamSubject('');
+                  setExamMaterialType('');
+                }}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+              >
+                Clear tags
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <select
+              aria-label="Exam course for upload"
+              value={examCourse}
+              onChange={(e) => setExamCourse(e.target.value as ExamCourse | '')}
+              className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-900 dark:text-slate-100"
+            >
+              <option value="">General (No Course)</option>
+              {EXAM_COURSES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Exam year for upload"
+              value={examYear}
+              onChange={(e) => setExamYear(e.target.value)}
+              className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-900 dark:text-slate-100"
+            >
+              <option value="">Any Year</option>
+              {EXAM_YEARS.map((y) => (
+                <option key={y} value={y}>
+                  {y}
+                </option>
+              ))}
+            </select>
+
+            <input
+              type="text"
+              aria-label="Exam subject for upload"
+              value={examSubject}
+              onChange={(e) => setExamSubject(e.target.value)}
+              maxLength={60}
+              placeholder="Subject (e.g. Anatomy, History)"
+              className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-900 dark:text-slate-100"
+            />
+
+            <select
+              aria-label="Exam material type for upload"
+              value={examMaterialType}
+              onChange={(e) => setExamMaterialType(e.target.value as ExamMaterialType | '')}
+              className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-xs text-slate-900 dark:text-slate-100"
+            >
+              <option value="">General Type</option>
+              {EXAM_MATERIAL_TYPES.map((t) => (
+                <option key={t.value} value={t.value}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
@@ -700,64 +826,151 @@ export function LibraryView({
           </div>
         ) : (
           <div className="space-y-3" data-testid="library-document-list">
-            {documents.map((doc) => {
-              const isExpanded = expandedDocId === doc.id;
-              const docChunks = chunksByDocId[doc.id] ?? [];
-              const isConfirmingDelete = confirmDeleteId === doc.id;
-
-              return (
-                <article
-                  key={doc.id}
-                  data-testid={`library-doc-${doc.id}`}
-                  className="p-4 md:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121822] space-y-3"
+            {/* Filter uploaded materials separately by course, year, subject, and type */}
+            <div className="flex flex-wrap items-center gap-2 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0E131D]/70">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Filter:
+              </span>
+              <select
+                aria-label="Filter library by course"
+                value={filterCourse}
+                onChange={(e) => setFilterCourse(e.target.value as ExamCourse | '')}
+                className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121822] text-xs text-slate-800 dark:text-slate-100"
+              >
+                <option value="">All Courses</option>
+                {EXAM_COURSES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter library by year"
+                value={filterYear}
+                onChange={(e) => setFilterYear(e.target.value)}
+                className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121822] text-xs text-slate-800 dark:text-slate-100"
+              >
+                <option value="">All Years</option>
+                {EXAM_YEARS.map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter library by material type"
+                value={filterType}
+                onChange={(e) => setFilterType(e.target.value as ExamMaterialType | '')}
+                className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121822] text-xs text-slate-800 dark:text-slate-100"
+              >
+                <option value="">All Types</option>
+                {EXAM_MATERIAL_TYPES.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                aria-label="Filter library by subject"
+                value={filterSubject}
+                onChange={(e) => setFilterSubject(e.target.value)}
+                placeholder="Subject..."
+                className="min-h-[34px] w-36 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121822] text-xs text-slate-800 dark:text-slate-100"
+              />
+              {hasActiveExamFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterCourse('');
+                    setFilterYear('');
+                    setFilterType('');
+                    setFilterSubject('');
+                  }}
+                  className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
                 >
-                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
-                      <h2 className="font-medium text-base text-slate-900 dark:text-white truncate">
-                        {doc.title}
-                      </h2>
-                      <div className="text-xs font-mono text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
-                        <span className="uppercase">{doc.kind}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {doc.chunkCount} {doc.chunkCount === 1 ? 'section' : 'sections'}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatFileSize(doc.sizeBytes)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {doc.embeddingModel ? doc.embeddingModel : 'keyword index'}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{formatShortDate(doc.createdAt)}</span>
-                      </div>
-                      {doc.tags.length > 0 && (
-                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                          Tags: {doc.tags.join(', ')}
-                        </div>
-                      )}
-                    </div>
+                  Reset
+                </button>
+              )}
+              <span className="ml-auto text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                {visibleDocuments.length}/{documents.length}
+              </span>
+            </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void toggleInspectChunks(doc.id)}
-                        className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-blue-500/60 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5"
-                      >
-                        {isExpanded ? (
-                          <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            {visibleDocuments.length === 0 ? (
+              <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400">
+                No documents match the selected Course / Year / Subject / Type filter.
+              </div>
+            ) : (
+              visibleDocuments.map((doc) => {
+                const isExpanded = expandedDocId === doc.id;
+                const docChunks = chunksByDocId[doc.id] ?? [];
+                const isConfirmingDelete = confirmDeleteId === doc.id;
+                const examBadge = formatExamMetaBadge(doc);
+
+                return (
+                  <article
+                    key={doc.id}
+                    data-testid={`library-doc-${doc.id}`}
+                    className="p-4 md:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121822] space-y-3"
+                  >
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <h2 className="font-medium text-base text-slate-900 dark:text-white truncate">
+                          {doc.title}
+                        </h2>
+                        {examBadge && (
+                          <div className="text-[11px] font-medium text-blue-700 dark:text-blue-300">
+                            {examBadge}
+                          </div>
                         )}
-                        <span>{isExpanded ? 'Hide Sections' : 'View Sections'}</span>
-                      </button>
+                        <div className="text-xs font-mono text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                          <span className="uppercase">{doc.kind}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {doc.chunkCount} {doc.chunkCount === 1 ? 'section' : 'sections'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatFileSize(doc.sizeBytes)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {doc.embeddingModel ? doc.embeddingModel : 'keyword index'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatShortDate(doc.createdAt)}</span>
+                        </div>
+                        {doc.tags.length > 0 && (
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            Tags: {doc.tags.join(', ')}
+                          </div>
+                        )}
+                      </div>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onAskInChat(`Check my library "${doc.title}" and answer: `)
-                        }
-                        className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-blue-500/60 text-xs font-medium text-blue-700 dark:text-blue-300 inline-flex items-center gap-1.5"
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void toggleInspectChunks(doc.id)}
+                          className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-blue-500/60 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5"
+                        >
+                          {isExpanded ? (
+                            <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{isExpanded ? 'Hide Sections' : 'View Sections'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAskInChat(
+                              examBadge
+                                ? `From "${doc.fileName || doc.title}" (${examBadge}), explain simply in Hinglish: `
+                                : `Check my library "${doc.title}" and answer: `,
+                              examBadge ? 'exam_prep' : undefined
+                            )
+                          }
+                          className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-blue-500/60 text-xs font-medium text-blue-700 dark:text-blue-300 inline-flex items-center gap-1.5"
                       >
                         <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Ask Jarvis</span>
@@ -835,7 +1048,8 @@ export function LibraryView({
                   )}
                 </article>
               );
-            })}
+            })
+            )}
           </div>
         )}
       </div>

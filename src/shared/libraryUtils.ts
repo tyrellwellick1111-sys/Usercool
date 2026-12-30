@@ -10,8 +10,14 @@ import {
   MAX_PDF_ATTACHMENT_BYTES,
   MAX_TEXT_ATTACHMENT_BYTES,
 } from './uploadUtils.ts';
+import {
+  buildExamMetaTags,
+  normalizeExamDocumentMeta,
+} from './examPrepUtils.ts';
 import type {
   AgentId,
+  ExamCourse,
+  ExamMaterialType,
   LibraryChunk,
   LibraryCitation,
   LibraryDocKind,
@@ -438,6 +444,10 @@ export function validateLibraryAddPayload(raw: unknown):
         fileName?: string;
         sizeBytes: number;
         tags: string[];
+        examCourse?: ExamCourse;
+        examYear?: string;
+        examSubject?: string;
+        examMaterialType?: ExamMaterialType;
       };
     }
   | { ok: false; error: string } {
@@ -460,12 +470,18 @@ export function validateLibraryAddPayload(raw: unknown):
   const mimeType =
     typeof obj.mimeType === 'string' ? sanitizeText(obj.mimeType, 64).toLowerCase() : undefined;
   const declaredSize = Number(obj.sizeBytes) || 0;
-  const tags = Array.isArray(obj.tags)
+  const examMeta = normalizeExamDocumentMeta({
+    examCourse: obj.examCourse,
+    examYear: obj.examYear,
+    examSubject: obj.examSubject,
+    examMaterialType: obj.examMaterialType,
+  });
+  const baseTags = Array.isArray(obj.tags)
     ? obj.tags
         .map((t) => sanitizeText(t, 28).toLowerCase())
         .filter(Boolean)
-        .slice(0, 6)
     : [];
+  const tags = Array.from(new Set([...baseTags, ...buildExamMetaTags(examMeta)])).slice(0, 10);
 
   if (!title) {
     return { ok: false, error: 'Document title is required.' };
@@ -491,6 +507,7 @@ export function validateLibraryAddPayload(raw: unknown):
           fileName: fileName || `${title.slice(0, 40)}.pdf`,
           sizeBytes: declaredSize,
           tags,
+          ...examMeta,
         },
       };
     }
@@ -516,6 +533,7 @@ export function validateLibraryAddPayload(raw: unknown):
         fileName: fileName || `${title.slice(0, 40)}.pdf`,
         sizeBytes: decodedBytes,
         tags,
+        ...examMeta,
       },
     };
   }
@@ -554,6 +572,7 @@ export function validateLibraryAddPayload(raw: unknown):
         fileName,
         sizeBytes: declaredSize,
         tags,
+        ...examMeta,
       },
     };
   }
@@ -578,6 +597,7 @@ export function validateLibraryAddPayload(raw: unknown):
       fileName,
       sizeBytes: Number(obj.sizeBytes) > 0 ? Math.min(MAX_TEXT_ATTACHMENT_BYTES, Number(obj.sizeBytes)) : utf8Bytes,
       tags,
+      ...examMeta,
     },
   };
 }

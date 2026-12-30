@@ -36,6 +36,7 @@ import {
   buildTranscriptionPrompt,
   clampSpeechPitch,
   clampSpeechRate,
+  clampVoiceSilenceWaitSec,
   DEFAULT_VOICE_SETTINGS,
   normalizeVoiceLanguage,
   normalizeVoiceStyle,
@@ -164,6 +165,7 @@ const VALID_AGENT_IDS = new Set([
   'planner',
   'writer',
   'curator',
+  'exam_prep',
 ]);
 
 // Bounded in-memory rate limiter for API endpoints
@@ -2854,6 +2856,12 @@ async function startServer() {
       if (typeof body.autoSendVoice === 'boolean') {
         draft.voiceSettings.autoSendVoice = body.autoSendVoice;
         draft.voiceSettings.autoSendVoiceUserSelected = true;
+      }
+      if (body.silenceWaitSec !== undefined) {
+        draft.voiceSettings.silenceWaitSec = clampVoiceSilenceWaitSec(
+          body.silenceWaitSec,
+          draft.voiceSettings.silenceWaitSec
+        );
       }
       if (typeof body.handsFreeMode === 'boolean') {
         draft.voiceSettings.handsFreeMode = body.handsFreeMode;

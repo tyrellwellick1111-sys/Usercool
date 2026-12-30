@@ -4,12 +4,15 @@ import {
   buildVoicePreviewText,
   clampSpeechPitch,
   clampSpeechRate,
+  clampVoiceSilenceWaitSec,
   classifyMicrophoneError,
   extractCompleteSpeechSentences,
   formatNoVoiceError,
   getInterSentencePauseMs,
+  getVoiceSilenceTimeoutMs,
   isHindiVoice,
   isValidVoiceTranscript,
+  mergeSpeechTranscriptSegments,
   MISSING_MALE_HINDI_VOICE_MESSAGE,
   normalizeVoiceStyle,
   pickSpeechSynthesisVoice,
@@ -18,9 +21,10 @@ import {
   resolveTtsUtteranceLang,
   sanitizeTextForSpeech,
   shouldRestartListeningAfterSpeech,
+  shouldSilentlyRestartRecognition,
   splitSpeechSentences,
   VOICE_CANCEL_WINDOW_MS,
-  VOICE_SILENCE_TIMEOUT_MS,
+  VOICE_SILENCE_WAIT_DEFAULT_SEC,
   type VoiceEngineState,
 } from '../shared/voiceUtils';
 
@@ -97,6 +101,13 @@ export function useVoiceEngine(options: {
   const [listeningElapsedSec, setListeningElapsedSec] = useState(0);
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const recognitionSessionIdRef = useRef(0);
+  const recognitionRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionCommittedTranscriptRef = useRef('');
+  const sessionLatestTranscriptRef = useRef('');
+  const sessionLastActivityMsRef = useRef(0);
+  const silentRestartCountRef = useRef(0);
+  const finishedBySilenceRef = useRef(false);
   const manualSendRequestedRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -135,6 +146,17 @@ export function useVoiceEngine(options: {
 
   const autoSendRef = useRef(voiceSettings.autoSendVoice);
   autoSendRef.current = voiceSettings.autoSendVoice;
+
+  const silenceWaitSecRef = useRef<number>(
+    clampVoiceSilenceWaitSec(
+      voiceSettings.silenceWaitSec,
+      VOICE_SILENCE_WAIT_DEFAULT_SEC
+    )
+  );
+  silenceWaitSecRef.current = clampVoiceSilenceWaitSec(
+    voiceSettings.silenceWaitSec,
+    VOICE_SILENCE_WAIT_DEFAULT_SEC
+  );
 
   const handsFreeRef = useRef(voiceSettings.handsFreeMode);
   handsFreeRef.current = voiceSettings.handsFreeMode;
@@ -364,6 +386,13 @@ export function useVoiceEngine(options: {
     if (silenceTimerRef.current !== null) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRecognitionRestartTimer = useCallback(() => {
+    if (recognitionRestartTimerRef.current !== null) {
+      clearTimeout(recognitionRestartTimerRef.current);
+      recognitionRestartTimerRef.current = null;
     }
   }, []);
 
@@ -645,9 +674,15 @@ export function useVoiceEngine(options: {
   );
 
   const stopListening = useCallback(() => {
+    recognitionSessionIdRef.current += 1;
     manualSendRequestedRef.current = false;
+    finishedBySilenceRef.current = false;
     suppressRecognitionRestartRef.current = true;
     clearSilenceTimer();
+    clearRecognitionRestartTimer();
+    sessionCommittedTranscriptRef.current = '';
+    sessionLatestTranscriptRef.current = '';
+    silentRestartCountRef.current = 0;
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -665,10 +700,11 @@ export function useVoiceEngine(options: {
     setStatus((prev) =>
       prev === 'listening' || prev === 'recording' ? 'idle' : prev
     );
-  }, [clearSilenceTimer, stopMetering]);
+  }, [clearRecognitionRestartTimer, clearSilenceTimer, stopMetering]);
 
   const stopListeningAndSend = useCallback(() => {
     clearSilenceTimer();
+    clearRecognitionRestartTimer();
     voiceSessionStoppedRef.current = false;
     suppressRecognitionRestartRef.current = false;
     manualSendRequestedRef.current = true;
@@ -676,8 +712,38 @@ export function useVoiceEngine(options: {
       try {
         recognitionRef.current.stop();
       } catch {
-        // Ignore stop errors if already stopped
+        // Fall through to finalize if recognition already ended
+        const textToSend = (
+          sessionLatestTranscriptRef.current || sessionCommittedTranscriptRef.current
+        ).trim();
+        recognitionRef.current = null;
+        manualSendRequestedRef.current = false;
+        sessionCommittedTranscriptRef.current = '';
+        sessionLatestTranscriptRef.current = '';
+        stopMetering();
+        setInterimText('');
+        if (textToSend) {
+          speechCallbackRef.current(textToSend, true);
+        }
+        setStatus('idle');
       }
+      return;
+    }
+    // If Android Chrome was between silent restarts, finalize buffered text immediately
+    const buffered = (
+      sessionLatestTranscriptRef.current || sessionCommittedTranscriptRef.current
+    ).trim();
+    if (buffered) {
+      recognitionSessionIdRef.current += 1;
+      manualSendRequestedRef.current = false;
+      finishedBySilenceRef.current = false;
+      sessionCommittedTranscriptRef.current = '';
+      sessionLatestTranscriptRef.current = '';
+      silentRestartCountRef.current = 0;
+      stopMetering();
+      setInterimText('');
+      setStatus('idle');
+      speechCallbackRef.current(buffered, true);
       return;
     }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -685,7 +751,7 @@ export function useVoiceEngine(options: {
       return;
     }
     manualSendRequestedRef.current = false;
-  }, [clearSilenceTimer]);
+  }, [clearRecognitionRestartTimer, clearSilenceTimer, stopMetering]);
 
   const speak = useCallback(
     async (
@@ -1411,11 +1477,27 @@ export function useVoiceEngine(options: {
   const startLiveDictation = useCallback(async () => {
     voiceSessionStoppedRef.current = false;
     clearSilenceTimer();
+    clearRecognitionRestartTimer();
     clearPendingSendTimer();
     clearHandsFreeRestartTimer();
     setVoiceError(null);
     stopSpeaking();
     suppressRecognitionRestartRef.current = false;
+    manualSendRequestedRef.current = false;
+    finishedBySilenceRef.current = false;
+    sessionCommittedTranscriptRef.current = '';
+    sessionLatestTranscriptRef.current = '';
+    sessionLastActivityMsRef.current = Date.now();
+    silentRestartCountRef.current = 0;
+
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort?.();
+      } catch {
+        // Ignore cleanup error
+      }
+      recognitionRef.current = null;
+    }
 
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
@@ -1435,137 +1517,304 @@ export function useVoiceEngine(options: {
       return;
     }
 
-    try {
-      const recognition = new Ctor();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = resolveSpeechRecognitionLang(langPrefRef.current);
-      recognitionRef.current = recognition;
+    const sessionId = ++recognitionSessionIdRef.current;
 
-      let committedTranscript = '';
-      let latestTranscript = '';
-      let hadError = false;
-      let fallbackTriggered = false;
-      let finishedBySilence = false;
+    const finalizeSession = (rawText?: string) => {
+      if (sessionId !== recognitionSessionIdRef.current) return;
+      clearSilenceTimer();
+      clearRecognitionRestartTimer();
+      recognitionRef.current = null;
+      stopMetering();
+      const text = (
+        rawText ??
+        sessionLatestTranscriptRef.current ??
+        sessionCommittedTranscriptRef.current
+      ).trim();
+      sessionCommittedTranscriptRef.current = '';
+      sessionLatestTranscriptRef.current = '';
+      silentRestartCountRef.current = 0;
+      manualSendRequestedRef.current = false;
+      finishedBySilenceRef.current = false;
+      setInterimText('');
+      if (voiceSessionStoppedRef.current) {
+        setStatus('idle');
+        return;
+      }
+      finalizeVoiceTranscript(text);
+    };
 
-      recognition.onresult = (event) => {
-        let finals = '';
-        let interim = '';
-        for (let i = 0; i < event.results.length; i++) {
-          const piece = event.results[i][0]?.transcript ?? '';
-          if (event.results[i].isFinal) {
-            finals += `${piece} `;
-          } else {
-            interim += piece;
-          }
-        }
-        committedTranscript = finals.trim();
-        latestTranscript = `${committedTranscript} ${interim}`.trim();
-        setInterimText(latestTranscript);
-
-        clearSilenceTimer();
-        if (latestTranscript.length > 0 && !voiceSessionStoppedRef.current) {
-          silenceTimerRef.current = setTimeout(() => {
-            silenceTimerRef.current = null;
-            finishedBySilence = true;
-            try {
-              recognition.stop();
-            } catch {
-              // Ignore if recognition already ended
-            }
-          }, VOICE_SILENCE_TIMEOUT_MS);
-        }
-      };
-
-      recognition.onerror = (event) => {
-        hadError = true;
-        clearSilenceTimer();
-        recognitionRef.current = null;
-        stopMetering();
-        setInterimText('');
-
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          setMicPermission('denied');
-          setVoiceError(classifyMicrophoneError({ error: event.error }).message);
-          setStatus('error');
-          return;
-        }
-
-        if (
-          (event.error === 'network' || event.error === 'audio-capture') &&
-          recorderSupported &&
-          !suppressRecognitionRestartRef.current
-        ) {
-          fallbackTriggered = true;
-          void startRecordingFallback();
-          return;
-        }
-
-        if (event.error === 'aborted') {
-          if (
-            (finishedBySilence || manualSendRequestedRef.current) &&
-            !voiceSessionStoppedRef.current &&
-            !suppressRecognitionRestartRef.current &&
-            latestTranscript.trim()
-          ) {
-            manualSendRequestedRef.current = false;
-            finalizeVoiceTranscript(latestTranscript);
-            return;
-          }
-          manualSendRequestedRef.current = false;
-          setStatus((prev) =>
-            prev === 'listening' || prev === 'recording' ? 'idle' : prev
-          );
-          return;
-        }
-
-        if (event.error === 'no-speech') {
-          setVoiceError('No speech heard. Tap the mic and speak clearly.');
+    const scheduleSilenceSend = () => {
+      clearSilenceTimer();
+      if (
+        !sessionLatestTranscriptRef.current.trim() ||
+        voiceSessionStoppedRef.current ||
+        sessionId !== recognitionSessionIdRef.current
+      ) {
+        return;
+      }
+      const waitMs = getVoiceSilenceTimeoutMs(silenceWaitSecRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        silenceTimerRef.current = null;
+        if (sessionId !== recognitionSessionIdRef.current) return;
+        if (voiceSessionStoppedRef.current) {
           setStatus('idle');
           return;
         }
-
-        setVoiceError(classifyMicrophoneError({ error: event.error }).message);
-        setStatus('error');
-      };
-
-      recognition.onend = () => {
-        clearSilenceTimer();
-        recognitionRef.current = null;
-        stopMetering();
-        const finalOut = (committedTranscript || latestTranscript).trim();
-        setInterimText('');
-        if (fallbackTriggered || hadError) {
+        finishedBySilenceRef.current = true;
+        clearRecognitionRestartTimer();
+        if (recognitionRef.current) {
+          try {
+            recognitionRef.current.stop();
+          } catch {
+            finalizeSession();
+          }
           return;
         }
-        const wasManualSend = manualSendRequestedRef.current;
-        manualSendRequestedRef.current = false;
-        if (
-          voiceSessionStoppedRef.current ||
-          (!finishedBySilence && !wasManualSend && suppressRecognitionRestartRef.current)
-        ) {
-          setStatus((prev) =>
-            prev === 'listening' || prev === 'recording' ? 'idle' : prev
-          );
-          return;
-        }
-        finalizeVoiceTranscript(finalOut);
-      };
+        // Recognition ended early and is between silent restarts — send accumulated text now
+        finalizeSession();
+      }, waitMs);
+    };
 
-      setStatus('listening');
-      recognition.start();
-    } catch (err) {
-      if (recorderSupported) {
-        await startRecordingFallback();
+    const launchRecognitionInstance = () => {
+      if (
+        sessionId !== recognitionSessionIdRef.current ||
+        voiceSessionStoppedRef.current ||
+        suppressRecognitionRestartRef.current ||
+        finishedBySilenceRef.current ||
+        manualSendRequestedRef.current
+      ) {
         return;
       }
-      const classified = classifyMicrophoneError(err);
-      setVoiceError(classified.message);
-      setStatus('error');
-    }
+
+      try {
+        const recognition = new Ctor();
+        recognition.continuous = false;
+        recognition.interimResults = true;
+        recognition.lang = resolveSpeechRecognitionLang(langPrefRef.current);
+        recognitionRef.current = recognition;
+
+        let instanceFinals = '';
+        let instanceLatest = '';
+        let hadError = false;
+        let softRestartRequested = false;
+        let fallbackTriggered = false;
+
+        const commitInstanceText = () => {
+          const piece = (instanceFinals || instanceLatest).trim();
+          if (piece) {
+            sessionCommittedTranscriptRef.current = mergeSpeechTranscriptSegments(
+              sessionCommittedTranscriptRef.current,
+              piece
+            );
+            sessionLatestTranscriptRef.current = sessionCommittedTranscriptRef.current;
+          }
+        };
+
+        const queueSilentRestart = (errorCode?: string) => {
+          const shouldRestart = shouldSilentlyRestartRecognition({
+            sessionStopped: voiceSessionStoppedRef.current,
+            suppressRestart: suppressRecognitionRestartRef.current,
+            finishedBySilence: finishedBySilenceRef.current,
+            manualSendRequested: manualSendRequestedRef.current,
+            fallbackTriggered,
+            hasTranscript: Boolean(sessionLatestTranscriptRef.current.trim()),
+            silenceTimerActive: silenceTimerRef.current !== null,
+            restartCount: silentRestartCountRef.current,
+            elapsedSinceActivityMs: Date.now() - sessionLastActivityMsRef.current,
+            errorCode,
+          });
+          if (!shouldRestart || sessionId !== recognitionSessionIdRef.current) {
+            return false;
+          }
+          silentRestartCountRef.current += 1;
+          clearRecognitionRestartTimer();
+          recognitionRestartTimerRef.current = setTimeout(() => {
+            recognitionRestartTimerRef.current = null;
+            launchRecognitionInstance();
+          }, 90);
+          return true;
+        };
+
+        recognition.onresult = (event) => {
+          if (sessionId !== recognitionSessionIdRef.current) return;
+          let finals = '';
+          let interim = '';
+          for (let i = 0; i < event.results.length; i++) {
+            const piece = event.results[i][0]?.transcript ?? '';
+            if (event.results[i].isFinal) {
+              finals += `${piece} `;
+            } else {
+              interim += piece;
+            }
+          }
+          instanceFinals = finals.trim();
+          instanceLatest = `${instanceFinals} ${interim}`.trim();
+
+          const merged = mergeSpeechTranscriptSegments(
+            sessionCommittedTranscriptRef.current,
+            instanceLatest
+          );
+          const didAdvance = merged !== sessionLatestTranscriptRef.current;
+          sessionLatestTranscriptRef.current = merged;
+          setInterimText(merged);
+
+          if (merged.length > 0 && didAdvance) {
+            sessionLastActivityMsRef.current = Date.now();
+            silentRestartCountRef.current = 0;
+            scheduleSilenceSend();
+          }
+        };
+
+        recognition.onerror = (event) => {
+          if (sessionId !== recognitionSessionIdRef.current) return;
+          hadError = true;
+          recognitionRef.current = null;
+
+          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            clearSilenceTimer();
+            clearRecognitionRestartTimer();
+            stopMetering();
+            setInterimText('');
+            setMicPermission('denied');
+            setVoiceError(classifyMicrophoneError({ error: event.error }).message);
+            setStatus('error');
+            return;
+          }
+
+          if (
+            (event.error === 'network' || event.error === 'audio-capture') &&
+            recorderSupported &&
+            !suppressRecognitionRestartRef.current
+          ) {
+            clearSilenceTimer();
+            clearRecognitionRestartTimer();
+            stopMetering();
+            fallbackTriggered = true;
+            void startRecordingFallback();
+            return;
+          }
+
+          if (event.error === 'aborted') {
+            commitInstanceText();
+            if (
+              (finishedBySilenceRef.current || manualSendRequestedRef.current) &&
+              !voiceSessionStoppedRef.current &&
+              !suppressRecognitionRestartRef.current &&
+              sessionLatestTranscriptRef.current.trim()
+            ) {
+              finalizeSession();
+              return;
+            }
+            if (queueSilentRestart('aborted')) {
+              return;
+            }
+            clearSilenceTimer();
+            stopMetering();
+            setInterimText('');
+            manualSendRequestedRef.current = false;
+            setStatus((prev) =>
+              prev === 'listening' || prev === 'recording' ? 'idle' : prev
+            );
+            return;
+          }
+
+          if (event.error === 'no-speech') {
+            commitInstanceText();
+            if (queueSilentRestart('no-speech')) {
+              softRestartRequested = true;
+              return;
+            }
+            clearSilenceTimer();
+            stopMetering();
+            const existing = sessionLatestTranscriptRef.current.trim();
+            if (existing) {
+              finalizeSession(existing);
+              return;
+            }
+            setInterimText('');
+            setVoiceError('No speech heard. Tap the mic and speak clearly.');
+            setStatus('idle');
+            return;
+          }
+
+          clearSilenceTimer();
+          clearRecognitionRestartTimer();
+          stopMetering();
+          setInterimText('');
+          setVoiceError(classifyMicrophoneError({ error: event.error }).message);
+          setStatus('error');
+        };
+
+        recognition.onend = () => {
+          if (sessionId !== recognitionSessionIdRef.current) return;
+          recognitionRef.current = null;
+          if (fallbackTriggered || (hadError && !softRestartRequested)) {
+            return;
+          }
+          if (softRestartRequested) {
+            return;
+          }
+
+          commitInstanceText();
+
+          const wasManualSend = manualSendRequestedRef.current;
+          const wasSilenceEnd = finishedBySilenceRef.current;
+          if (
+            voiceSessionStoppedRef.current ||
+            (!wasSilenceEnd && !wasManualSend && suppressRecognitionRestartRef.current)
+          ) {
+            clearSilenceTimer();
+            clearRecognitionRestartTimer();
+            stopMetering();
+            setInterimText('');
+            setStatus((prev) =>
+              prev === 'listening' || prev === 'recording' ? 'idle' : prev
+            );
+            return;
+          }
+
+          if (wasSilenceEnd || wasManualSend) {
+            finalizeSession();
+            return;
+          }
+
+          // Android Chrome ended recognition early before full silence wait elapsed:
+          // silently restart without clearing the silence timer or losing/duplicating text.
+          if (queueSilentRestart()) {
+            return;
+          }
+
+          finalizeSession();
+        };
+
+        setStatus('listening');
+        recognition.start();
+      } catch (err) {
+        if (sessionId !== recognitionSessionIdRef.current) return;
+        const existing = sessionLatestTranscriptRef.current.trim();
+        if (existing && (finishedBySilenceRef.current || manualSendRequestedRef.current)) {
+          finalizeSession(existing);
+          return;
+        }
+        if (recorderSupported && !existing) {
+          void startRecordingFallback();
+          return;
+        }
+        clearSilenceTimer();
+        clearRecognitionRestartTimer();
+        stopMetering();
+        setInterimText('');
+        const classified = classifyMicrophoneError(err);
+        setVoiceError(classified.message);
+        setStatus('error');
+      }
+    };
+
+    launchRecognitionInstance();
   }, [
     clearHandsFreeRestartTimer,
     clearPendingSendTimer,
+    clearRecognitionRestartTimer,
     clearSilenceTimer,
     ensureMicrophoneAccess,
     finalizeVoiceTranscript,

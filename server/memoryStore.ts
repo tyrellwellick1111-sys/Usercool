@@ -5,7 +5,9 @@ import { DEFAULT_AGENTS } from '../src/shared/agents.ts';
 import {
   clampSpeechPitch,
   clampSpeechRate,
+  clampVoiceSilenceWaitSec,
   normalizeVoiceStyle,
+  VOICE_SILENCE_WAIT_DEFAULT_SEC,
 } from '../src/shared/voiceUtils.ts';
 import { reconcileMissedReminders } from '../src/shared/reminderUtils.ts';
 import {
@@ -166,6 +168,7 @@ function createInitialWorkspaceState(): WorkspaceState {
     recognitionLang: 'bilingual',
     autoSendVoice: true,
     autoSendVoiceUserSelected: false,
+    silenceWaitSec: VOICE_SILENCE_WAIT_DEFAULT_SEC,
     handsFreeMode: false,
     speechRate: 1.0,
     speechPitch: 1.0,
@@ -396,6 +399,10 @@ export async function readWorkspace(): Promise<WorkspaceState> {
               autoSendVoice: parsed.voiceSettings.autoSendVoiceUserSelected
                 ? Boolean(parsed.voiceSettings.autoSendVoice)
                 : true,
+              silenceWaitSec: clampVoiceSilenceWaitSec(
+                parsed.voiceSettings.silenceWaitSec,
+                VOICE_SILENCE_WAIT_DEFAULT_SEC
+              ),
               speechPitch: clampSpeechPitch(
                 parsed.voiceSettings.speechPitch,
                 style === 'tyler' ? 0.7 : 1.0

@@ -14,9 +14,13 @@ import type { VoiceLanguage, VoiceSettings, VoiceStyle } from '../shared/types';
 import {
   clampSpeechPitch,
   clampSpeechRate,
+  clampVoiceSilenceWaitSec,
   getVoiceStyleDefaults,
   normalizeVoiceStyle,
   resolveVoiceDisplayStatus,
+  VOICE_SILENCE_WAIT_DEFAULT_SEC,
+  VOICE_SILENCE_WAIT_MAX_SEC,
+  VOICE_SILENCE_WAIT_MIN_SEC,
 } from '../shared/voiceUtils';
 import { formatElapsedListeningTime } from '../shared/conversationUtils';
 
@@ -388,6 +392,41 @@ export function VoiceOrbBar({
               onChange={(e) =>
                 onUpdateVoiceSettings({
                   speechRate: clampSpeechRate(Number(e.target.value), activeRate),
+                })
+              }
+              className="w-24 accent-blue-600 cursor-pointer"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor="voice-silence-wait-slider"
+              className="font-medium text-slate-600 dark:text-slate-400 font-mono tabular-nums"
+            >
+              Wait{' '}
+              {clampVoiceSilenceWaitSec(
+                voiceSettings.silenceWaitSec,
+                VOICE_SILENCE_WAIT_DEFAULT_SEC
+              )}
+              s
+            </label>
+            <input
+              id="voice-silence-wait-slider"
+              aria-label="Mic silence wait time in seconds"
+              type="range"
+              min={VOICE_SILENCE_WAIT_MIN_SEC}
+              max={VOICE_SILENCE_WAIT_MAX_SEC}
+              step="1"
+              value={clampVoiceSilenceWaitSec(
+                voiceSettings.silenceWaitSec,
+                VOICE_SILENCE_WAIT_DEFAULT_SEC
+              )}
+              onChange={(e) =>
+                onUpdateVoiceSettings({
+                  silenceWaitSec: clampVoiceSilenceWaitSec(
+                    Number(e.target.value),
+                    VOICE_SILENCE_WAIT_DEFAULT_SEC
+                  ),
                 })
               }
               className="w-24 accent-blue-600 cursor-pointer"

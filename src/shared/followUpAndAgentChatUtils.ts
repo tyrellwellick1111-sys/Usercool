@@ -231,5 +231,6 @@ export function getDefaultSessionTitleForAgent(
   if (agentId === 'planner') return 'Planner Chat';
   if (agentId === 'architect') return 'Architect Chat';
   if (agentId === 'curator') return 'Memory Chat';
+  if (agentId === 'exam_prep') return 'Exam Prep Chat';
   return agentName ? `${agentName} Chat` : 'New Session';
 }

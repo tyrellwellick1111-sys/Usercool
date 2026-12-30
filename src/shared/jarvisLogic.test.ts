@@ -23,6 +23,7 @@ import {
   formatFileSize,
   formatUserFriendlyError,
   getDefaultAttachmentPrompt,
+  getResearchDepthConfig,
   hasDuplicateMemoryTitle,
   isCodeFileName,
   isQuotaErrorMessage,
@@ -1643,6 +1644,79 @@ test('DailyQuotaTracker tracks total calls, calls per model, 429 errors, and res
   assert.deepEqual(snap2.callsByModel, {});
   assert.equal(snap2.errors429Count, 0);
   assert.equal(snap2.last429At, null);
+});
+
+test('getResearchDepthConfig and selectModelForTurn differentiate Quick (3-5 lines, lite) vs Deep (detailed, stronger model only when Lite mode is OFF)', () => {
+  const quick = getResearchDepthConfig('quick');
+  const deepFull = getResearchDepthConfig('deep', { liteMode: false });
+  const deepLite = getResearchDepthConfig('deep', { liteMode: true });
+
+  assert.equal(quick.maxOutputTokens, 420);
+  assert.equal(quick.thinkingPreference, 'MINIMAL');
+  assert.equal(quick.depthInstruction.includes('3 to 5 short lines'), true);
+
+  assert.equal(deepFull.maxOutputTokens > quick.maxOutputTokens, true);
+  assert.equal(deepFull.maxOutputTokens, 2048);
+  assert.equal(deepFull.thinkingPreference, 'MEDIUM');
+  assert.equal(deepFull.depthInstruction.includes('detailed, well-structured'), true);
+
+  assert.equal(deepLite.maxOutputTokens > quick.maxOutputTokens, true);
+  assert.equal(deepLite.maxOutputTokens < deepFull.maxOutputTokens, true);
+  assert.equal(deepLite.thinkingPreference, 'MINIMAL');
+
+  const research = DEFAULT_AGENTS.find((a) => a.id === 'research')!;
+  assert.equal(
+    selectModelForTurn({
+      agent: research,
+      prompt: 'Explain quantum computing',
+      fastPath: false,
+      hasAttachment: false,
+      delegationDepth: 0,
+      allowSearch: true,
+      liteMode: false,
+      researchMode: 'quick',
+    }),
+    'gemini-3.5-flash-lite'
+  );
+  assert.equal(
+    selectModelForTurn({
+      agent: research,
+      prompt: 'Explain quantum computing',
+      fastPath: false,
+      hasAttachment: false,
+      delegationDepth: 0,
+      allowSearch: true,
+      liteMode: false,
+      researchMode: 'deep',
+    }),
+    'gemini-4-hydrogen'
+  );
+  assert.equal(
+    selectModelForTurn({
+      agent: research,
+      prompt: 'Explain quantum computing',
+      fastPath: false,
+      hasAttachment: false,
+      delegationDepth: 0,
+      allowSearch: false,
+      liteMode: false,
+      researchMode: 'deep',
+    }),
+    'gemini-4-hydrogen'
+  );
+  assert.equal(
+    selectModelForTurn({
+      agent: research,
+      prompt: 'Explain quantum computing',
+      fastPath: false,
+      hasAttachment: false,
+      delegationDepth: 0,
+      allowSearch: true,
+      liteMode: true,
+      researchMode: 'deep',
+    }),
+    'gemini-3.5-flash-lite'
+  );
 });
 
 
