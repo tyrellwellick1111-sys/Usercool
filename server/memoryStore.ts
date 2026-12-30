@@ -377,6 +377,7 @@ export async function readWorkspace(): Promise<WorkspaceState> {
             const style =
               parsed.voiceSettings.voiceStyleUserSelected ||
               rawStyle === 'tyler' ||
+              rawStyle === 'professional' ||
               rawStyle === 'friendly'
                 ? normalizeVoiceStyle(rawStyle)
                 : 'friendly';
@@ -385,7 +386,9 @@ export async function readWorkspace(): Promise<WorkspaceState> {
               ...parsed.voiceSettings,
               voiceStyle: style,
               voiceStyleUserSelected: Boolean(
-                parsed.voiceSettings.voiceStyleUserSelected || rawStyle === 'tyler'
+                parsed.voiceSettings.voiceStyleUserSelected ||
+                  rawStyle === 'tyler' ||
+                  rawStyle === 'professional'
               ),
               ttsEngine: parsed.voiceSettings.ttsEngineUserSelected
                 ? parsed.voiceSettings.ttsEngine ?? 'browser'

@@ -281,9 +281,10 @@ export function SettingsView({
                 }}
                 className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-sm text-slate-900 dark:text-slate-100"
               >
-                <option value="friendly">Friendly (Warm)</option>
+                <option value="friendly">Friendly (Default — Close Friend)</option>
+                <option value="professional">Professional (Clean, Formal)</option>
                 <option value="tyler">Tyler (Calm, Deep, Blunt)</option>
-                <option value="default">Default (Standard)</option>
+                <option value="default">Standard (Neutral)</option>
               </select>
             </div>
 
@@ -1228,9 +1229,10 @@ export function SettingsView({
                     }}
                     className="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0E131D] text-sm text-slate-900 dark:text-slate-100"
                   >
-                    <option value="friendly">Friendly (Default — Warm)</option>
+                    <option value="friendly">Friendly (Default — Close Friend)</option>
+                    <option value="professional">Professional (Clean, Formal)</option>
                     <option value="tyler">Tyler (Calm, Blunt, Deep)</option>
-                    <option value="default">Default (Standard Assistant)</option>
+                    <option value="default">Standard (Neutral)</option>
                   </select>
                 </div>
 

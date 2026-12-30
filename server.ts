@@ -2824,6 +2824,7 @@ async function startServer() {
       }
       if (
         body.voiceStyle === 'friendly' ||
+        body.voiceStyle === 'professional' ||
         body.voiceStyle === 'tyler' ||
         body.voiceStyle === 'default'
       ) {
@@ -3687,9 +3688,31 @@ async function startServer() {
 
   // Frontend middleware / static serving
   if (!IS_PROD) {
+    if (!process.env.DISABLE_HMR) {
+      process.env.DISABLE_HMR = 'true';
+    }
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+      plugins: [
+        {
+          name: 'jarvis-disable-dev-ws-connect',
+          enforce: 'post',
+          transform(code, id) {
+            if (id.includes('vite/dist/client/client.mjs')) {
+              return code
+                .replaceAll(
+                  'await wsTransport.connect(handlers);',
+                  '/* HMR WebSocket disabled in middleware mode */'
+                )
+                .replace(
+                  'wsTransport.send(data);',
+                  '/* no-op when HMR WebSocket disabled */'
+                );
+            }
+          },
+        },
+      ],
     });
     app.use(vite.middlewares);
   } else {

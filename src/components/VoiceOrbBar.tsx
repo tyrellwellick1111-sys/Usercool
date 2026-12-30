@@ -155,7 +155,11 @@ export function VoiceOrbBar({
                 ? ` · ${formatElapsedListeningTime(listeningElapsedSec)}`
                 : ''}
               {displayStatus === 'Speaking' && ttsFallbackActive ? ' (Browser)' : ''}
-              {activeStyle === 'tyler' ? ' · Tyler' : ''}
+              {activeStyle === 'tyler'
+                ? ' · Tyler'
+                : activeStyle === 'professional'
+                  ? ' · Pro'
+                  : ''}
             </span>
           </span>
 
@@ -316,8 +320,9 @@ export function VoiceOrbBar({
               className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0D121B] text-slate-800 dark:text-slate-200"
             >
               <option value="friendly">Friendly (Default)</option>
+              <option value="professional">Professional</option>
               <option value="tyler">Tyler</option>
-              <option value="default">Default</option>
+              <option value="default">Standard</option>
             </select>
           </div>
 

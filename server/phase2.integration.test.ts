@@ -472,8 +472,14 @@ test('Phase 2 Integration: update_memory updates existing vault record and appro
   assert.equal(guardTurn.toolsUsed[0].verified, true);
 });
 
-test('Voice style integration: Friendly is default (<100 words), Default is neutral, Tyler uses Tyler directive, and personal facts save safely', async () => {
+test('Voice style integration: Friendly is default (close-friend prompt), Professional is formal, Default is neutral, Tyler uses Tyler directive, and personal facts save safely', async () => {
   const friendlyDefaultWorkspace = makeWorkspace();
+  const professionalWorkspace = makeWorkspace({
+    voiceSettings: {
+      ...makeWorkspace().voiceSettings,
+      voiceStyle: 'professional',
+    },
+  });
   const explicitDefaultWorkspace = makeWorkspace({
     voiceSettings: {
       ...makeWorkspace().voiceSettings,
@@ -534,7 +540,7 @@ test('Voice style integration: Friendly is default (<100 words), Default is neut
   });
   assert.equal(privateTurn.addedMemories.length, 0);
 
-  // 3. Explicit Default preset omits both Friendly and Tyler directives
+  // 3. Explicit Default preset omits Friendly, Professional, and Tyler directives
   await runAgentTurn({
     agent: orchestrator,
     prompt: 'Status report.',
@@ -554,14 +560,29 @@ test('Voice style integration: Friendly is default (<100 words), Default is neut
     retryDelayMs: 0,
   });
 
-  assert.equal(capturedInstructions.length, 4);
+  // 5. Professional preset injects formal Professional directive in a single call
+  await runAgentTurn({
+    agent: orchestrator,
+    prompt: 'Write a status update.',
+    history: [],
+    workspace: professionalWorkspace,
+    geminiClient: captureClient,
+    retryDelayMs: 0,
+  });
+
+  assert.equal(capturedInstructions.length, 5);
   assert.equal(capturedInstructions[0].includes('Friendly Preset'), true);
+  assert.equal(capturedInstructions[0].includes('bhai'), true);
+  assert.equal(capturedInstructions[0].includes('Code, documents, PDFs'), true);
   assert.equal(capturedInstructions[0].includes('User Name'), true);
   assert.equal(capturedInstructions[2].includes('Friendly Preset'), false);
+  assert.equal(capturedInstructions[2].includes('Professional Preset'), false);
   assert.equal(capturedInstructions[2].includes('Tyler Preset'), false);
   assert.equal(capturedInstructions[3].includes('Tyler Preset'), true);
   assert.equal(capturedInstructions[3].includes('100% original wording'), true);
   assert.equal(capturedInstructions[3].includes('Devanagari'), true);
+  assert.equal(capturedInstructions[4].includes('Professional Preset'), true);
+  assert.equal(capturedInstructions[4].includes('no slang'), true);
 });
 
 test('Speed integration: simple chat uses 1-call fast path on Flash-Lite with MINIMAL thinking and caches repeated memory lookups', async () => {

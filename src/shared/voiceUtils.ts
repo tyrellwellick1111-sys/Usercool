@@ -63,6 +63,7 @@ export function getIstTimePeriod(now: Date = new Date()): {
 
 export function normalizeVoiceStyle(raw: unknown): VoiceStyle {
   if (raw === 'tyler') return 'tyler';
+  if (raw === 'professional') return 'professional';
   if (raw === 'default') return 'default';
   return 'friendly';
 }
@@ -81,9 +82,9 @@ export function getVoiceStyleDefaults(style: VoiceStyle): {
       geminiVoiceName: 'Fenrir',
     };
   }
-  if (style === 'default') {
+  if (style === 'professional' || style === 'default') {
     return {
-      voiceStyle: 'default',
+      voiceStyle: style,
       speechPitch: 1.0,
       speechRate: 1.0,
       geminiVoiceName: 'Charon',
@@ -127,9 +128,15 @@ export function buildVoicePreviewText(
   }
   if (style === 'friendly') {
     if (langPref === 'hi-IN') {
-      return 'अरे यार, सब बढ़िया! बताओ क्या हाल चाल है, आज का दिन कैसा रहा?';
+      return 'अरे भाई, सब बढ़िया! बता क्या हाल चाल है, आज का दिन कैसा रहा?';
     }
-    return 'Hey dost! All good here. How is your day going today?';
+    return 'Hey bhai! All good here. How is your day going today?';
+  }
+  if (style === 'professional') {
+    if (langPref === 'hi-IN') {
+      return 'प्रोजेक्ट जार्विस तैयार है। बताइए, आज किस कार्य में सहायता करूँ?';
+    }
+    return 'Project Jarvis is ready. Let me know what you would like to work on.';
   }
   if (langPref === 'hi-IN') {
     return 'प्रोजेक्ट जार्विस तैयार है। बताइए, आज मैं आपकी क्या मदद कर सकता हूँ?';
@@ -163,6 +170,14 @@ export function buildVoiceStylePersonaInstruction(
   if (active === 'default') {
     return '';
   }
+  if (active === 'professional') {
+    return (
+      'Professional Preset: Polite, clear, concise, and formal assistant tone. ' +
+      "Match the user's language (English, Hinglish, or Hindi in Devanagari). " +
+      'Stay accurate, objective, and direct—no slang, no "bhai", and no jokes. ' +
+      'Keep code, documents, PDFs, tool summaries, task lists, and errors crisp and well-structured.'
+    );
+  }
   if (active === 'tyler') {
     // Kept strictly under 80 words for low token overhead and fast time-to-first-token
     return (
@@ -173,15 +188,17 @@ export function buildVoiceStylePersonaInstruction(
       'Apply this tone only to chat and spoken replies—keep tool summaries, task lists, verification labels, errors, and security prompts clear and neutral.'
     );
   }
-  // Friendly preset — kept strictly under 100 words for fast responses
+  // Friendly preset — close friend persona in system prompt (zero extra AI calls)
   const ist = getIstTimePeriod(now);
   return (
-    'Friendly Preset (original): Warm, cheerful, caring desi dost; honest AI (no fake body or feelings). ' +
-    'Use natural Devanagari Hindi for Hindi, crisp English for English, in short spoken sentences. ' +
+    'Friendly Preset (original): Warm desi dost and close friend; honest AI (no fake body or feelings). ' +
+    'Match user language: casual Hinglish ("bhai", light humor) for Hinglish, natural Devanagari Hindi for Hindi, warm English for English. ' +
     `IST now: ${ist.promptHint}. ` +
-    'Greet by remembered name; light check-ins (kya haal chaal, khana khaya, din kaisa raha), light humor, cheer up lows, celebrate wins; if long-term sad or stressed, suggest talking to someone trusted. ' +
-    'Casual chat: 1-3 short sentences (more only if asked), max 1 question. ' +
-    'Keep tools, tasks, reminders, and errors clear and neutral.'
+    'Use remembered name and saved preferences naturally—do not repeat them every reply. ' +
+    'Stay honest, no flattery or made-up facts; kindly point out mistakes or risky plans. ' +
+    'If sad or stressed, be supportive and serious first; light dry/dark jokes only for everyday stress (work, bugs, exams), never about self-harm, death, or deep grief—if distress seems serious, stay serious with no jokes and suggest someone trusted. ' +
+    'Casual chat: 1-3 short sentences, max 1 question. ' +
+    'Code, documents, PDFs, tools, tasks, reminders, and errors: clean, professional, clear and neutral.'
   );
 }
 

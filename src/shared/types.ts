@@ -337,7 +337,7 @@ export interface AgentRunRecord {
 
 export type VoiceLanguage = 'bilingual' | 'en-IN' | 'en-US' | 'hi-IN';
 
-export type VoiceStyle = 'friendly' | 'tyler' | 'default';
+export type VoiceStyle = 'friendly' | 'professional' | 'tyler' | 'default';
 
 export interface VoiceSettings {
   ttsEnabled: boolean;

@@ -237,6 +237,7 @@ test('auto-send silence timing constants, pending_send display status, noise fil
 
 test('Voice style defaults, clamping, inter-sentence pauses, and preview text support Friendly (default), Tyler, and Default', () => {
   assert.equal(normalizeVoiceStyle('friendly'), 'friendly');
+  assert.equal(normalizeVoiceStyle('professional'), 'professional');
   assert.equal(normalizeVoiceStyle('tyler'), 'tyler');
   assert.equal(normalizeVoiceStyle('default'), 'default');
   assert.equal(normalizeVoiceStyle('unknown'), 'friendly');
@@ -247,6 +248,12 @@ test('Voice style defaults, clamping, inter-sentence pauses, and preview text su
   assert.equal(friendlyDefaults.speechPitch, 1.0);
   assert.equal(friendlyDefaults.speechRate, 1.0);
   assert.equal(friendlyDefaults.geminiVoiceName, 'Puck');
+
+  const proDefaults = getVoiceStyleDefaults('professional');
+  assert.equal(proDefaults.voiceStyle, 'professional');
+  assert.equal(proDefaults.speechPitch, 1.0);
+  assert.equal(proDefaults.speechRate, 1.0);
+  assert.equal(proDefaults.geminiVoiceName, 'Charon');
 
   const tylerDefaults = getVoiceStyleDefaults('tyler');
   assert.equal(tylerDefaults.speechPitch, 0.7);
@@ -277,6 +284,14 @@ test('Voice style defaults, clamping, inter-sentence pauses, and preview text su
   const friendlyHi = buildVoicePreviewText('friendly', 'hi-IN');
   assert.equal(containsDevanagari(friendlyEn), false);
   assert.equal(containsDevanagari(friendlyHi), true);
+  assert.equal(friendlyEn.toLowerCase().includes('bhai'), true);
+  assert.equal(friendlyHi.includes('भाई'), true);
+
+  const proEn = buildVoicePreviewText('professional', 'en-IN');
+  const proHi = buildVoicePreviewText('professional', 'hi-IN');
+  assert.equal(containsDevanagari(proEn), false);
+  assert.equal(containsDevanagari(proHi), true);
+  assert.equal(proEn.toLowerCase().includes('bhai'), false);
 
   const sentences = splitSpeechSentences('First line. Second line! तीसरा वाक्य।', 180);
   assert.deepEqual(sentences, ['First line.', 'Second line!', 'तीसरा वाक्य।']);
@@ -352,7 +367,7 @@ test('DEFAULT_VOICE_SETTINGS provides clean Friendly default reset values', () =
   assert.equal(DEFAULT_VOICE_SETTINGS.browserVoiceLang, '');
 });
 
-test('Friendly persona uses IST time periods (with late-night rest reminder) and stays under 100 words', () => {
+test('Friendly persona uses close-friend Hinglish tone, honesty, safe stress support, clean code/PDF rules, and IST time periods', () => {
   const morningUtc = new Date('2026-12-13T03:00:00.000Z'); // 08:30 IST
   const afternoonUtc = new Date('2026-12-13T08:00:00.000Z'); // 13:30 IST
   const eveningUtc = new Date('2026-12-13T13:00:00.000Z'); // 18:30 IST
@@ -366,10 +381,20 @@ test('Friendly persona uses IST time periods (with late-night rest reminder) and
   for (const dt of [morningUtc, afternoonUtc, eveningUtc, nightUtc]) {
     const prompt = buildVoiceStylePersonaInstruction('friendly', dt);
     const words = prompt.trim().split(/\s+/).length;
-    assert.equal(words < 100, true, `Expected Friendly persona under 100 words, got ${words}`);
+    assert.equal(words < 140, true, `Expected Friendly persona under 140 words, got ${words}`);
     assert.equal(prompt.includes('desi dost'), true);
+    assert.equal(prompt.includes('bhai'), true);
+    assert.equal(prompt.includes('Hinglish'), true);
     assert.equal(prompt.includes('Devanagari'), true);
     assert.equal(prompt.includes('no fake body or feelings'), true);
+    assert.equal(prompt.includes('do not repeat them every reply'), true);
+    assert.equal(prompt.includes('no flattery or made-up facts'), true);
+    assert.equal(prompt.includes('risky plans'), true);
+    assert.equal(prompt.includes('supportive and serious first'), true);
+    assert.equal(prompt.includes('dark jokes only for everyday stress'), true);
+    assert.equal(prompt.includes('never about self-harm'), true);
+    assert.equal(prompt.includes('Code, documents, PDFs'), true);
+    assert.equal(prompt.includes('professional'), true);
     assert.equal(prompt.includes('1-3 short sentences'), true);
     assert.equal(prompt.includes('max 1 question'), true);
     assert.equal(prompt.includes('clear and neutral'), true);
@@ -378,6 +403,18 @@ test('Friendly persona uses IST time periods (with late-night rest reminder) and
   const nightPrompt = buildVoiceStylePersonaInstruction('friendly', nightUtc);
   assert.equal(nightPrompt.toLowerCase().includes('rest'), true);
   assert.equal(buildVoiceStylePersonaInstruction(undefined, morningUtc).includes('Friendly Preset'), true);
+});
+
+test('Professional persona is formal, concise, free of slang/jokes, and keeps code/docs/PDFs structured', () => {
+  const proPrompt = buildVoiceStylePersonaInstruction('professional');
+  const words = proPrompt.trim().split(/\s+/).length;
+  assert.equal(words < 60, true, `Expected Professional persona under 60 words, got ${words}`);
+  assert.equal(proPrompt.includes('Professional Preset'), true);
+  assert.equal(proPrompt.includes('no slang'), true);
+  assert.equal(proPrompt.includes('no jokes'), true);
+  assert.equal(proPrompt.includes('code, documents, PDFs'), true);
+  assert.equal(proPrompt.includes('Friendly Preset'), false);
+  assert.equal(proPrompt.includes('Tyler Preset'), false);
 });
 
 test('filterHindiAndEnglishVoices lists all available hi-IN and English voices and excludes other languages', () => {
