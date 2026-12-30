@@ -1,33 +1,55 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AgentsView } from './components/AgentsView';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthGate } from './components/AuthGate';
 import { BackupReminderBanner } from './components/BackupReminderBanner';
 import type { ChatComposerHandle } from './components/ChatComposer';
 import { CommandView, type StreamingProgress } from './components/CommandView';
-import { FocusView } from './components/FocusView';
-import { HealthView } from './components/HealthView';
-import {
-  type AddLibraryDocResponse,
-  type LibrarySearchMatch,
-  type LibraryStatsSummary,
-  LibraryView,
+import type {
+  AddLibraryDocResponse,
+  LibrarySearchMatch,
+  LibraryStatsSummary,
 } from './components/LibraryView';
-import { MemoryView } from './components/MemoryView';
 import { MobileNavBar } from './components/MobileNavBar';
 import { OfflineBanner } from './components/OfflineBanner';
 import type { QuickCaptureResult } from './components/QuickCaptureBar';
 import { ReminderAlertBanner } from './components/ReminderAlertBanner';
-import { RoutinesView, type ActiveRoutineExecution } from './components/RoutinesView';
-import { SettingsView } from './components/SettingsView';
-import {
-  type GenerateStudyPackApiResponse,
-  StudyView,
-} from './components/StudyView';
-import { TasksView } from './components/TasksView';
+import type { ActiveRoutineExecution } from './components/RoutinesView';
+import type { GenerateStudyPackApiResponse } from './components/StudyView';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
-import { WeeklySummaryModal } from './components/WeeklySummaryModal';
 import { useCloudSync } from './hooks/useCloudSync';
 import { useVoiceEngine, type VoiceStatus } from './hooks/useVoiceEngine';
+
+const AgentsView = lazy(() =>
+  import('./components/AgentsView').then((m) => ({ default: m.AgentsView }))
+);
+const FocusView = lazy(() =>
+  import('./components/FocusView').then((m) => ({ default: m.FocusView }))
+);
+const HealthView = lazy(() =>
+  import('./components/HealthView').then((m) => ({ default: m.HealthView }))
+);
+const LibraryView = lazy(() =>
+  import('./components/LibraryView').then((m) => ({ default: m.LibraryView }))
+);
+const MemoryView = lazy(() =>
+  import('./components/MemoryView').then((m) => ({ default: m.MemoryView }))
+);
+const RoutinesView = lazy(() =>
+  import('./components/RoutinesView').then((m) => ({ default: m.RoutinesView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const StudyView = lazy(() =>
+  import('./components/StudyView').then((m) => ({ default: m.StudyView }))
+);
+const TasksView = lazy(() =>
+  import('./components/TasksView').then((m) => ({ default: m.TasksView }))
+);
+const WeeklySummaryModal = lazy(() =>
+  import('./components/WeeklySummaryModal').then((m) => ({
+    default: m.WeeklySummaryModal,
+  }))
+);
 import {
   advanceFocusTick,
   buildPhaseStartSpeechText,
@@ -50,6 +72,16 @@ import {
   isQuotaErrorMessage,
   normalizeResearchMode,
 } from './shared/jarvisLogic';
+import { isReplyCurrent } from './shared/conversationUtils';
+import {
+  evaluateVoiceAttachmentCommand,
+  isPdfExportCommand,
+} from './shared/pdfAndFileVoiceUtils';
+import { parseLocalAppCommand } from './shared/localAppCommands';
+import {
+  getDefaultChatModeForAgent,
+  getDefaultSessionTitleForAgent,
+} from './shared/followUpAndAgentChatUtils';
 import {
   buildExpiredFileNotice,
   isUploadedFileExpired,
@@ -117,6 +149,7 @@ import type {
   TaskPriority,
   TurnTimingMetrics,
   VoiceSettings,
+  ChatMode,
   WorkspaceState,
 } from './shared/types';
 import {
@@ -195,6 +228,15 @@ export default function App() {
     timestamp: string;
   } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeChatRequestIdRef = useRef<number>(0);
+  const activeSessionIdRef = useRef<string>('');
+  const privateModeRef = useRef<boolean>(false);
+  privateModeRef.current = privateMode;
+  const localCmdDepsRef = useRef<{
+    exportBackup?: () => Promise<{ ok: boolean; error?: string }>;
+    updateSecurity?: (patch: Partial<SecuritySettings>) => Promise<void>;
+    togglePrivate?: (enabled: boolean) => void;
+  }>({});
   const lastInputSourceRef = useRef<'typed' | 'mic'>('typed');
   const voiceApiRef = useRef<ReturnType<typeof useVoiceEngine> | null>(null);
   const appBootMsRef = useRef<number>(Date.now());
@@ -480,7 +522,11 @@ export default function App() {
   };
 
   const stopStreaming = useCallback(() => {
+    activeChatRequestIdRef.current += 1;
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setStreamingState(null);
+    setIsSending(false);
   }, []);
 
   const submitCommand = useCallback(
@@ -494,18 +540,136 @@ export default function App() {
     ) => {
       if (!workspace || !activeSession || isSending) return;
       const text = (overridePrompt ?? composerRef.current?.getText() ?? '').trim();
+      const cameFromMicHint = Boolean(
+        options?.fromMic || (!overridePrompt && lastInputSourceRef.current === 'mic')
+      );
+      const voiceFileDecision =
+        cameFromMicHint && text
+          ? evaluateVoiceAttachmentCommand({
+              prompt: text,
+              hasAttachment: Boolean(fileAttachment),
+              attachmentName: fileAttachment?.name,
+              hasRecentAssistantReply: (privateMode ? privateMessages : activeSession.messages).some(
+                (m) => m.role === 'assistant'
+              ),
+            })
+          : { status: 'none' as const };
+
+      if (voiceFileDecision.status === 'ask_clarify' && voiceFileDecision.question) {
+        setChatError(null);
+        setConsolidateNotice(voiceFileDecision.question);
+        if (!overridePrompt) composerRef.current?.clear();
+        void voiceApiRef.current?.speak(
+          voiceFileDecision.question,
+          workspace.voiceSettings.voiceName,
+          { allowWhenSessionStopped: false, restartHandsFree: true }
+        );
+        return;
+      }
+
       const attached = stripHeavyAttachmentState(
         options && 'attachmentOverride' in options
           ? options.attachmentOverride ?? null
           : overridePrompt
-            ? null
+            ? voiceFileDecision.status === 'use_attachment'
+              ? fileAttachment
+              : null
             : fileAttachment
       );
       const activeResearchMode = options?.researchModeOverride ?? researchMode;
       if (!text && !attached) return;
 
+      if (!attached && isPdfExportCommand(text)) {
+        const msgPool = privateMode ? privateMessages : activeSession.messages;
+        const lastAssistant = [...msgPool].reverse().find((m) => m.role === 'assistant');
+        if (!lastAssistant) {
+          setConsolidateNotice('PDF banane ke liye pehle koi assistant reply hona chahiye.');
+          return;
+        }
+        const { downloadHindiTextPdf } = await import('./utils/hindiPdfGenerator');
+        const pdfRes = await downloadHindiTextPdf({
+          title: activeSession.title || 'Jarvis Export',
+          content: lastAssistant.content,
+        });
+        if (pdfRes.ok) {
+          setChatError(null);
+          setConsolidateNotice(
+            `PDF download started: ${pdfRes.filename} (${pdfRes.pageCount} page${pdfRes.pageCount === 1 ? '' : 's'}).`
+          );
+        } else {
+          setChatError(pdfRes.error || 'Could not generate PDF.');
+        }
+        if (!overridePrompt) composerRef.current?.clear();
+        return;
+      }
+
+      if (!attached) {
+        const localCmd = parseLocalAppCommand(text);
+        if (localCmd) {
+          if (!overridePrompt) composerRef.current?.clear();
+          setChatError(null);
+          let report = '';
+          if (localCmd.type === 'confirm_destructive') {
+            report = localCmd.message;
+          } else if (localCmd.type === 'navigate') {
+            setActiveTab(localCmd.tab);
+            report = `Opened ${localCmd.label}.`;
+          } else if (localCmd.type === 'set_theme') {
+            setIsDark(localCmd.dark);
+            report = `Switched to ${localCmd.dark ? 'Dark' : 'Light'} mode.`;
+          } else if (localCmd.type === 'set_lite_mode') {
+            if (localCmdDepsRef.current.updateSecurity) {
+              await localCmdDepsRef.current.updateSecurity({ liteMode: localCmd.enabled });
+              report = `Lite mode turned ${localCmd.enabled ? 'ON' : 'OFF'}.`;
+            } else {
+              report = 'Could not update Lite mode right now.';
+            }
+          } else if (localCmd.type === 'set_private_mode') {
+            if (localCmdDepsRef.current.togglePrivate) {
+              localCmdDepsRef.current.togglePrivate(localCmd.enabled);
+              report = `Private Mode turned ${localCmd.enabled ? 'ON' : 'OFF'}.`;
+            }
+          } else if (localCmd.type === 'download_backup') {
+            if (localCmdDepsRef.current.exportBackup) {
+              const res = await localCmdDepsRef.current.exportBackup();
+              report = res.ok
+                ? 'Backup download started (API keys and passcode excluded).'
+                : `Backup failed: ${res.error || 'Unknown error.'}`;
+            } else {
+              report = 'Backup handler is not ready yet.';
+            }
+          }
+          if (report) {
+            setConsolidateNotice(report);
+            if (cameFromMicHint || workspace.voiceSettings.ttsEnabled) {
+              void voiceApiRef.current?.speak(
+                report,
+                workspace.voiceSettings.voiceName,
+                {
+                  allowWhenSessionStopped: !cameFromMicHint,
+                  restartHandsFree: cameFromMicHint,
+                }
+              );
+            }
+          }
+          return;
+        }
+      }
+
       const submitStartedAt = Date.now();
       const isPrivateTurn = privateMode;
+      const requestSessionId = activeSession.id;
+      const requestId = ++activeChatRequestIdRef.current;
+      activeSessionIdRef.current = requestSessionId;
+      const isCurrentTurn = () =>
+        isReplyCurrent({
+          requestId,
+          activeRequestId: activeChatRequestIdRef.current,
+          sessionId: requestSessionId,
+          activeSessionId: activeSessionIdRef.current,
+          isPrivateTurn,
+          currentPrivateMode: privateModeRef.current,
+        });
 
       const cameFromMic = Boolean(
         options?.fromMic || (!overridePrompt && lastInputSourceRef.current === 'mic')
@@ -702,6 +866,9 @@ export default function App() {
         errText: string,
         opts?: { isQuotaError?: boolean; allowRetry?: boolean }
       ) => {
+        if (!isCurrentTurn()) {
+          return;
+        }
         if (streamingSpeechActive) {
           activeVoiceApi?.stopSpeaking();
           streamingSpeechActive = false;
@@ -714,7 +881,7 @@ export default function App() {
             return {
               ...prev,
               sessions: prev.sessions.map((s) =>
-                s.id === activeSession.id
+                s.id === requestSessionId
                   ? {
                       ...s,
                       messages: s.messages.filter((m) => m.id !== optimisticId),
@@ -792,6 +959,7 @@ export default function App() {
         let completedDone = false;
 
         const handleSseBlock = (block: string) => {
+          if (!isCurrentTurn()) return;
           const lines = block.split('\n');
           let eventName = 'message';
           const dataLines: string[] = [];
@@ -932,19 +1100,28 @@ export default function App() {
           handleSseBlock(buffer);
         }
 
-        if (!completedDone) {
+        if (!completedDone && isCurrentTurn()) {
           restoreFailedInput('Response stream ended early. Please try again.');
         }
       } catch (err) {
+        if (!isCurrentTurn()) {
+          if (streamingSpeechActive) {
+            activeVoiceApi?.stopSpeaking();
+            streamingSpeechActive = false;
+          }
+          return;
+        }
         if ((err as { name?: string })?.name === 'AbortError') {
           restoreFailedInput('Response stopped by user.', { allowRetry: false });
         } else {
           restoreFailedInput(formatUserFriendlyError(err, 'chat'));
         }
       } finally {
-        abortControllerRef.current = null;
-        setStreamingState(null);
-        setIsSending(false);
+        if (requestId === activeChatRequestIdRef.current) {
+          abortControllerRef.current = null;
+          setStreamingState(null);
+          setIsSending(false);
+        }
       }
     },
     [
@@ -1054,17 +1231,48 @@ export default function App() {
     void refreshAuthStatus();
   }, [refreshAuthStatus, voice]);
 
-  const handleNewSession = async () => {
+  const handleNewSession = async (
+    chatMode?: ChatMode,
+    agentIdOverride?: AgentId | 'auto'
+  ) => {
+    stopStreaming();
+    const targetAgent: AgentId | 'auto' =
+      agentIdOverride ??
+      (chatMode === 'coding'
+        ? 'coding'
+        : chatMode === 'research'
+          ? 'research'
+          : chatMode === 'general'
+            ? 'auto'
+            : selectedAgentId);
+    const resolvedMode: ChatMode =
+      chatMode ?? getDefaultChatModeForAgent(targetAgent);
+    const agentMeta = workspace?.agents.find((a) => a.id === targetAgent);
+    const defaultTitle = getDefaultSessionTitleForAgent(targetAgent, agentMeta?.name);
+
+    if (privateModeRef.current) {
+      setPrivateMessages([]);
+      setSelectedAgentId(targetAgent);
+      setConsolidateNotice(null);
+      setActiveTab('command');
+      return;
+    }
+
     try {
       const res = await authFetch('/api/sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: 'New Session' }),
+        body: JSON.stringify({
+          title: defaultTitle,
+          chatMode: resolvedMode,
+          agentId: targetAgent,
+        }),
       });
       const data = (await res.json()) as { workspace?: WorkspaceState };
       if (res.ok && data.workspace) {
+        activeSessionIdRef.current = data.workspace.activeSessionId;
         setWorkspace(data.workspace);
-        setSelectedAgentId('auto');
+        setSelectedAgentId(targetAgent);
         setConsolidateNotice(null);
         setActiveTab('command');
       }
@@ -1073,7 +1281,18 @@ export default function App() {
     }
   };
 
+  const handleSelectAgent = async (nextAgentId: AgentId | 'auto') => {
+    if (nextAgentId === selectedAgentId) {
+      setActiveTab('command');
+      return;
+    }
+    await handleNewSession(getDefaultChatModeForAgent(nextAgentId), nextAgentId);
+  };
+
   const handleSelectSession = async (id: string) => {
+    if (id !== activeSessionIdRef.current) {
+      stopStreaming();
+    }
     try {
       const res = await authFetch(`/api/sessions/${encodeURIComponent(id)}`, {
         method: 'PATCH',
@@ -1082,6 +1301,7 @@ export default function App() {
       });
       const data = (await res.json()) as { workspace?: WorkspaceState };
       if (res.ok && data.workspace) {
+        activeSessionIdRef.current = data.workspace.activeSessionId;
         setWorkspace(data.workspace);
         setConsolidateNotice(null);
         const sess = data.workspace.sessions.find((s) => s.id === id);
@@ -1093,6 +1313,9 @@ export default function App() {
   };
 
   const handleDeleteSession = async (id: string) => {
+    if (id === activeSessionIdRef.current) {
+      stopStreaming();
+    }
     try {
       const res = await authFetch(`/api/sessions/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -1102,6 +1325,7 @@ export default function App() {
         fileDeleteWarnings?: string[];
       };
       if (res.ok && data.workspace) {
+        activeSessionIdRef.current = data.workspace.activeSessionId;
         setWorkspace(data.workspace);
         if (Array.isArray(data.fileDeleteWarnings) && data.fileDeleteWarnings.length > 0) {
           setChatError(data.fileDeleteWarnings.join(' '));
@@ -1146,15 +1370,17 @@ export default function App() {
   };
 
   const handleTogglePrivateMode = useCallback(() => {
+    stopStreaming();
     setPrivateMode((prev) => {
       const next = !prev;
+      privateModeRef.current = next;
       if (!next) {
         setPrivateMessages([]);
       }
       return next;
     });
     setChatError(null);
-  }, []);
+  }, [stopStreaming]);
 
   const handleDeleteAllHistory = async (): Promise<boolean> => {
     try {
@@ -1646,6 +1872,19 @@ export default function App() {
       setChatError('Could not update security guardrails.');
     }
   };
+  localCmdDepsRef.current = {
+    exportBackup: handleExportFullBackup,
+    updateSecurity: handleUpdateSecuritySettings,
+    togglePrivate: (enabled: boolean) => {
+      stopStreaming();
+      privateModeRef.current = enabled;
+      setPrivateMode(enabled);
+      if (!enabled) {
+        setPrivateMessages([]);
+      }
+      setChatError(null);
+    },
+  };
 
   const handleUpdateNudgeSettings = useCallback(
     async (
@@ -1841,7 +2080,7 @@ export default function App() {
     await handleUpdateMemory(memory.id, { pinned: !memory.pinned });
   };
 
-  const handleDeleteMemory = async (id: string) => {
+  const handleDeleteMemory = async (id: string): Promise<boolean> => {
     try {
       const res = await authFetch(`/api/memories/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -1849,9 +2088,12 @@ export default function App() {
       const data = (await res.json()) as { workspace?: WorkspaceState };
       if (res.ok && data.workspace) {
         setWorkspace(data.workspace);
+        return true;
       }
+      return false;
     } catch {
       setChatError('Could not delete memory.');
+      return false;
     }
   };
 
@@ -3305,6 +3547,7 @@ export default function App() {
             chatError={chatError}
             canRetryChat={Boolean(lastFailedChat && chatError)}
             voiceStatus={voice.status}
+            listeningElapsedSec={voice.listeningElapsedSec}
             micPermission={voice.micPermission}
             ttsFallbackActive={voice.ttsFallbackActive}
             interimText={voice.interimText}
@@ -3318,9 +3561,20 @@ export default function App() {
             privateMessages={privateMessages}
             onClearPrivateMessages={() => setPrivateMessages([])}
             onSelectSession={(id) => void handleSelectSession(id)}
+            onNewSessionMode={(mode) =>
+              void handleNewSession(
+                mode,
+                mode === 'coding'
+                  ? 'coding'
+                  : mode === 'research'
+                    ? 'research'
+                    : 'auto'
+              )
+            }
             onDeleteSession={(id) => void handleDeleteSession(id)}
             onConsolidateSession={(id) => void handleConsolidateSession(id)}
-            onSelectAgent={setSelectedAgentId}
+            onSelectAgent={(id) => void handleSelectAgent(id)}
+            showFollowUps={workspace.securitySettings.showFollowUps !== false}
             onChangeResearchMode={setResearchMode}
             onAttachFile={handleAttachFile}
             onAttachmentError={handleAttachmentError}
@@ -3336,6 +3590,7 @@ export default function App() {
             onCancelPendingVoiceSend={voice.cancelPendingVoiceSend}
             onStopVoiceSession={voice.stopVoiceSession}
             onStopListening={voice.stopListening}
+            onStopListeningAndSend={voice.stopListeningAndSend}
             onSpeakMessage={(text, agentId) => {
               const agentVoice = workspace.agents.find(
                 (a) => a.id === agentId
@@ -3392,10 +3647,46 @@ export default function App() {
             onTurnOffNudgeKind={handleTurnOffNudgeKind}
             onOpenWeeklySummary={() => setWeeklySummaryOpen(true)}
             onQuickCapture={handleQuickCaptureSave}
+            onUpdateMemoryContent={(id, content) =>
+              handleUpdateMemory(id, { content })
+            }
+            onDeleteMemoryItem={(id) => handleDeleteMemory(id)}
+            onConfirmMemorySuggestion={(sug) => {
+              const clampedImp = (Math.min(5, Math.max(1, Math.round(sug.importance))) as 1 | 2 | 3 | 4 | 5);
+              if (sug.existingId) {
+                return handleUpdateMemory(sug.existingId, {
+                  title: sug.title,
+                  content: sug.content,
+                  tier: sug.tier,
+                  category: sug.category,
+                  importance: clampedImp,
+                  pinned: sug.pinned,
+                  tags: sug.tags,
+                  allowSensitive: sug.reason === 'sensitive',
+                });
+              }
+              return handleCreateMemory({
+                title: sug.title,
+                content: sug.content,
+                tier: sug.tier,
+                category: sug.category,
+                importance: clampedImp,
+                pinned: sug.pinned,
+                tags: sug.tags,
+                allowSensitive: sug.reason === 'sensitive',
+              });
+            }}
             authFetch={authFetch}
           />
         )}
 
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center py-16 text-sm text-slate-500 dark:text-slate-400">
+              Loading view…
+            </div>
+          }
+        >
         {activeTab === 'focus' && (
           <FocusView
             focusState={focusState}
@@ -3441,7 +3732,9 @@ export default function App() {
             onUpdateMemory={handleUpdateMemory}
             onImportMemories={handleImportMemories}
             onTogglePin={handleToggleMemoryPin}
-            onDeleteMemory={handleDeleteMemory}
+            onDeleteMemory={async (id) => {
+              await handleDeleteMemory(id);
+            }}
             onSearchMemories={handleSearchMemories}
           />
         )}
@@ -3470,8 +3763,7 @@ export default function App() {
             agentRuns={workspace.agentRuns ?? []}
             onUpdateAgent={handleUpdateAgent}
             onLaunchAgent={(id) => {
-              setSelectedAgentId(id);
-              setActiveTab('command');
+              void handleSelectAgent(id);
             }}
           />
         )}
@@ -3573,26 +3865,31 @@ export default function App() {
             />
           );
         })()}
+        </Suspense>
       </main>
 
       <MobileNavBar activeTab={activeTab} onSelectTab={setActiveTab} />
 
-      <WeeklySummaryModal
-        open={weeklySummaryOpen}
-        report={weeklyReport}
-        onClose={() => setWeeklySummaryOpen(false)}
-        onSpeakSummary={(text) => {
-          void voice.speak(text, workspace.voiceSettings.voiceName, {
-            allowWhenSessionStopped: true,
-            restartHandsFree: false,
-          });
-        }}
-        onSendSummaryToChat={() => {
-          setWeeklySummaryOpen(false);
-          setActiveTab('command');
-          void submitCommand('Give me my weekly summary');
-        }}
-      />
+      {weeklySummaryOpen && (
+        <Suspense fallback={null}>
+          <WeeklySummaryModal
+            open={weeklySummaryOpen}
+            report={weeklyReport}
+            onClose={() => setWeeklySummaryOpen(false)}
+            onSpeakSummary={(text) => {
+              void voice.speak(text, workspace.voiceSettings.voiceName, {
+                allowWhenSessionStopped: true,
+                restartHandsFree: false,
+              });
+            }}
+            onSendSummaryToChat={() => {
+              setWeeklySummaryOpen(false);
+              setActiveTab('command');
+              void submitCommand('Give me my weekly summary');
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

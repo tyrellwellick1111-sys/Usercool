@@ -18,9 +18,11 @@ import {
   normalizeVoiceStyle,
   resolveVoiceDisplayStatus,
 } from '../shared/voiceUtils';
+import { formatElapsedListeningTime } from '../shared/conversationUtils';
 
 interface VoiceOrbBarProps {
   status: VoiceStatus;
+  listeningElapsedSec?: number;
   isSending?: boolean;
   voiceError?: string | null;
   micPermission?: MicPermissionState;
@@ -39,6 +41,7 @@ const BAR_FACTORS = [0.45, 0.78, 1.0, 0.65, 0.9, 0.52, 0.72];
 
 export function VoiceOrbBar({
   status,
+  listeningElapsedSec = 0,
   isSending = false,
   voiceError = null,
   micPermission = 'unknown',
@@ -148,6 +151,9 @@ export function VoiceOrbBar({
             )}
             <span>
               {displayStatus}
+              {displayStatus === 'Listening' && listeningElapsedSec > 0
+                ? ` · ${formatElapsedListeningTime(listeningElapsedSec)}`
+                : ''}
               {displayStatus === 'Speaking' && ttsFallbackActive ? ' (Browser)' : ''}
               {activeStyle === 'tyler' ? ' · Tyler' : ''}
             </span>

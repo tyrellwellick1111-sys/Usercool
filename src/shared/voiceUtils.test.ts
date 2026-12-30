@@ -201,7 +201,7 @@ test('shouldAutoSpeakReply speaks mic replies always and typed replies only when
 });
 
 test('auto-send silence timing constants, pending_send display status, noise filter, and hands-free guard behave accurately', () => {
-  assert.equal(VOICE_SILENCE_TIMEOUT_MS, 1500);
+  assert.equal(VOICE_SILENCE_TIMEOUT_MS, 4000);
   assert.equal(VOICE_CANCEL_WINDOW_MS, 1000);
 
   assert.equal(

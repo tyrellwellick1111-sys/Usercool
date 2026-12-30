@@ -261,7 +261,7 @@ export function HealthView({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
                 <Shield className="w-4 h-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                <span>Quota Meter</span>
+                <span>Usage Meter (Estimated)</span>
               </div>
               <span
                 data-testid="health-quota-guard-badge"
@@ -299,11 +299,14 @@ export function HealthView({
                         data-testid="health-quota-total-calls"
                         className="font-display text-xl font-semibold tabular-nums text-slate-900 dark:text-white"
                       >
-                        {usedCalls} / {limitCalls} calls today
+                        {usedCalls} / {limitCalls} est. calls
                       </span>
                       <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        {pct}%
+                        {pct}% of local target
                       </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Counted in memory since last server start (resets on restart / IST midnight).
                     </div>
                     <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                       <div
@@ -363,6 +366,18 @@ export function HealthView({
                       {errors429}
                     </span>
                   </div>
+
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-600 dark:text-slate-400">
+                      Provider remaining quota
+                    </span>
+                    <span
+                      data-testid="health-quota-provider-remaining"
+                      className="font-mono font-semibold text-slate-600 dark:text-slate-300"
+                    >
+                      Unknown
+                    </span>
+                  </div>
                 </div>
               );
             })()}
@@ -372,7 +387,7 @@ export function HealthView({
               className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed"
             >
               {snapshot?.quotaGuard?.notice ||
-                'Free daily quota is healthy. Requests are well below the warning threshold.'}
+                'Local estimate only: exact remaining provider quota and token totals are not exposed by the API.'}
             </p>
           </div>
 

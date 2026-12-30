@@ -2,6 +2,7 @@ import type {
   AIProviderId,
   ProviderStatusInfo,
 } from '../../src/shared/providerUtils.ts';
+import { applyUserDefinedRealityRule } from '../../src/shared/memoryRealityUtils.ts';
 import { createGeminiProvider } from './geminiProvider.ts';
 import { createGroqProvider } from './groqProvider.ts';
 import { createClaudeProvider, createGrokProvider } from './stubProviders.ts';
@@ -93,7 +94,11 @@ export function createProviderRegistry(
         };
       }
 
-      const result = await adapter.generateText(req);
+      const enforcedReq: ProviderGenerateRequest = {
+        ...req,
+        systemInstruction: applyUserDefinedRealityRule(req.systemInstruction),
+      };
+      const result = await adapter.generateText(enforcedReq);
       if (
         !result.ok &&
         (result.errorKind === 'quota' ||

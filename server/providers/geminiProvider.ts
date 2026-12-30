@@ -3,6 +3,7 @@ import {
   type ProviderLastError,
   type ProviderStatusInfo,
 } from '../../src/shared/providerUtils.ts';
+import { applyUserDefinedRealityRule } from '../../src/shared/memoryRealityUtils.ts';
 import {
   type DailyQuotaTracker,
   serverQuotaTracker,
@@ -110,9 +111,7 @@ export function createGeminiProvider(
             model,
             contents: req.prompt,
             config: {
-              ...(req.systemInstruction
-                ? { systemInstruction: req.systemInstruction }
-                : {}),
+              systemInstruction: applyUserDefinedRealityRule(req.systemInstruction),
               ...(typeof req.maxTokens === 'number'
                 ? { maxOutputTokens: req.maxTokens }
                 : {}),

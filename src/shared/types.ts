@@ -111,6 +111,8 @@ export interface SecuritySettings {
   requireMemoryApproval: boolean;
   allowWebGrounding: boolean;
   liteMode?: boolean;
+  showFollowUps?: boolean;
+  shareCrossAgentContext?: boolean;
 }
 
 export type FreeTierModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
@@ -260,6 +262,27 @@ export interface UploadStatusResponse {
   result?: UploadedFileRef;
 }
 
+export interface SavedMemoryEvent {
+  id: string;
+  title: string;
+  content: string;
+  action: 'saved' | 'updated';
+}
+
+export interface PendingMemorySuggestion {
+  title: string;
+  content: string;
+  tier: MemoryTier;
+  category: MemoryCategory;
+  importance: number;
+  pinned: boolean;
+  tags: string[];
+  reason: 'unsure' | 'sensitive';
+  existingId?: string;
+}
+
+export type ChatMode = 'general' | 'coding' | 'research';
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -279,15 +302,19 @@ export interface ChatMessage {
   sources?: GroundingSource[];
   libraryCitations?: LibraryCitation[];
   recalledMemoryIds?: string[];
+  savedMemoryEvents?: SavedMemoryEvent[];
+  pendingMemorySuggestions?: PendingMemorySuggestion[];
   attachmentName?: string;
   uploadedFileRef?: UploadedFileRef;
   pendingActionIds?: string[];
+  followUps?: string[];
   createdAt: string;
 }
 
 export interface ConversationSession {
   id: string;
   title: string;
+  chatMode?: ChatMode;
   activeAgentId: AgentId | 'auto';
   messages: ChatMessage[];
   createdAt: string;
@@ -389,6 +416,7 @@ export interface ApiQuotaTelemetry {
 export interface HealthStatusSnapshot {
   ok: boolean;
   geminiConfigured: boolean;
+  tavilyConfigured?: boolean;
   authConfigured: boolean;
   liteMode?: boolean;
   defaultFastModel: FreeTierModelId;

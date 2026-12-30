@@ -7,6 +7,21 @@ import {
   type Part,
   type Tool,
 } from '@google/genai';
+import { extractCurrentTopicAnchor } from '../src/shared/conversationUtils.ts';
+import { planMemoryCaptures } from '../src/shared/memoryCaptureUtils.ts';
+import {
+  applyUserDefinedRealityRule,
+  matchRelevantUserMemories,
+} from '../src/shared/memoryRealityUtils.ts';
+import {
+  buildFollowUpInstruction,
+  createStreamingFollowUpFilter,
+  extractFollowUpsFromReply,
+  filterSessionsForContext,
+  shouldGenerateFollowUps,
+} from '../src/shared/followUpAndAgentChatUtils.ts';
+import { resolvePromptReference } from '../src/shared/localAppCommands.ts';
+import { isTavilyConfigured, searchTavily } from './tavilySearch.ts';
 import {
   assembleConversationContext,
   buildRealTurnWhyTrace,
@@ -537,14 +552,20 @@ function buildFastPathSystemInstruction(params: {
   recalledMemories: MemoryItem[];
   voiceStyle?: VoiceStyle;
   privateMode?: boolean;
+  topicAnchor?: { anchor: string; isFollowUp: boolean } | null;
 }): string {
-  const { agent, recalledMemories, voiceStyle, privateMode } = params;
+  const { agent, recalledMemories, voiceStyle, privateMode, topicAnchor } = params;
   const personaBlock = buildVoiceStylePersonaInstruction(voiceStyle);
   const lines = [
     `You are ${agent.name} inside PROJECT JARVIS, a fast, helpful personal AI assistant.`,
     ...(personaBlock ? [personaBlock] : []),
     `Keep replies clear, accurate, concise, and natural to read or speak aloud.`,
   ];
+  if (topicAnchor?.isFollowUp) {
+    lines.push(
+      `Stay on the current topic ("${topicAnchor.anchor}"). Answer the follow-up directly in context without switching topics.`
+    );
+  }
   if (privateMode) {
     lines.push(
       `Private Mode is ON: do not claim you saved anything to memory, tasks, notes, or history.`
@@ -585,6 +606,7 @@ function buildSystemInstruction(params: {
   libraryChunksSelected?: RankedLibraryChunk[];
   libraryDocumentCount?: number;
   libraryNoMatchFound?: boolean;
+  topicAnchor?: { anchor: string; isFollowUp: boolean } | null;
 }): string {
   const {
     agent,
@@ -612,6 +634,7 @@ function buildSystemInstruction(params: {
     libraryChunksSelected = [],
     libraryDocumentCount = 0,
     libraryNoMatchFound = false,
+    topicAnchor = null,
   } = params;
 
   const personaBlock = buildVoiceStylePersonaInstruction(voiceStyle);
@@ -653,6 +676,13 @@ function buildSystemInstruction(params: {
     ...(personaBlock ? ['', personaBlock, ''] : []),
     `Security & Execution Guidelines:`,
     `- Be accurate, crisp, well-structured, and practical.`,
+    ...(topicAnchor
+      ? [
+          topicAnchor.isFollowUp
+            ? `- TOPIC FOCUS: The user appears to be asking a follow-up on the active topic ("${topicAnchor.anchor}"). Stay strictly on this topic unless they clearly start a new one.`
+            : `- CURRENT TOPIC: Recent thread topic is "${topicAnchor.anchor}".`,
+        ]
+      : []),
     ...(privateMode
       ? [
           `- PRIVATE MODE IS ACTIVE: Do NOT save memories, tasks, notes, or chat history. Write tools are disabled for this turn; if asked to save something, inform the user that Private Mode is ON.`,
@@ -762,6 +792,7 @@ function buildSystemInstruction(params: {
 
 export interface AgentTurnOutput {
   replyText: string;
+  followUps?: string[];
   subtasks: string[];
   planSteps: ExecutionPlanStep[];
   delegatedAgents: AgentId[];
@@ -777,6 +808,7 @@ export interface AgentTurnOutput {
   recalledMemoryIds: string[];
   addedMemories: MemoryItem[];
   updatedMemories: MemoryItem[];
+  pendingMemorySuggestions?: import('../src/shared/types.ts').PendingMemorySuggestion[];
   addedTasks: TaskItem[];
   updatedTasks: TaskItem[];
   completedTaskIds: string[];
@@ -824,6 +856,8 @@ export async function runAgentTurn(params: {
   nowMs?: number;
   searchGroundingCooldown?: SearchGroundingCooldownController;
   quotaTracker?: DailyQuotaTracker;
+  tavilySearchFn?: typeof searchTavily;
+  tavilyConfiguredFn?: () => boolean;
 }): Promise<AgentTurnOutput> {
   const startedAt = Date.now();
   const {
@@ -839,7 +873,7 @@ export async function runAgentTurn(params: {
     fileAttachment,
     libraryDocuments = [],
     libraryChunks = [],
-    onDelta,
+    onDelta: rawOnDelta,
     onTool,
     onModelSelected,
     abortSignal,
@@ -851,6 +885,8 @@ export async function runAgentTurn(params: {
     nowMs,
     searchGroundingCooldown = serverSearchGroundingCooldown,
     quotaTracker = serverQuotaTracker,
+    tavilySearchFn = searchTavily,
+    tavilyConfiguredFn = isTavilyConfigured,
   } = params;
   const researchMode = normalizeResearchMode(rawResearchMode);
   const referenceNow = clientNow ?? new Date();
@@ -871,13 +907,26 @@ export async function runAgentTurn(params: {
     requireMemoryApproval: false,
     allowWebGrounding: true,
     liteMode: false,
+    showFollowUps: true,
+    shareCrossAgentContext: false,
   };
   const liteMode = Boolean(securitySettings.liteMode);
+  const followUpsEnabled = securitySettings.showFollowUps !== false;
+  const shareCrossAgentContext = Boolean(securitySettings.shareCrossAgentContext);
+  const wantFollowUps =
+    delegationDepth === 0 &&
+    shouldGenerateFollowUps({ prompt, enabled: followUpsEnabled });
+  const followUpFilter = createStreamingFollowUpFilter((delta) => {
+    rawOnDelta?.(delta);
+  });
+  const onDelta = rawOnDelta
+    ? (deltaText: string) => followUpFilter.push(deltaText)
+    : undefined;
   const voiceStyle = normalizeVoiceStyle(workspace.voiceSettings?.voiceStyle);
 
   const buildImmediateNoticeTurn = (replyText: string): AgentTurnOutput => {
     const totalMs = Math.max(1, Date.now() - startedAt);
-    onDelta?.(replyText);
+    rawOnDelta?.(replyText);
     const routingCategory: RoutingCategory =
       routingDecision?.category ?? routingCategoryFromAgentId(agent.id);
     const whyTrace = buildRealTurnWhyTrace({
@@ -985,25 +1034,43 @@ export async function runAgentTurn(params: {
     ? attachmentSensitive.matches.map((m) => m.label).join(', ')
     : null;
 
-  // Auto-save small safe personal details (name, likes, routine, exams, goals) in existing memory
-  // Respect Private Mode, attachment memory guard, research no-auto-save guard, sensitive-data detection, and requireMemoryApproval guardrails.
+  // Auto-save confident non-sensitive personal details (name, location, likes, routine, exams, goals).
+  // Deduplicate automatically, update corrections in place, and ask confirmation for unsure or soft-sensitive facts.
+  const pendingMemorySuggestions: import('../src/shared/types.ts').PendingMemorySuggestion[] = [];
   if (
     !privateMode &&
+    !hasAttachment &&
     !securitySettings.requireMemoryApproval &&
     delegationDepth === 0 &&
     agent.enableMemoryTools &&
     allowAttachmentMemoryWrites &&
     allowResearchMemoryWrites
   ) {
-    const personalCandidates = extractPersonalMemoryCandidates(prompt);
-    if (personalCandidates.length > 0) {
+    const capturePlans = planMemoryCaptures(prompt, workspace.memories);
+    if (capturePlans.length > 0) {
       const nowIso = new Date().toISOString();
-      for (const candidate of personalCandidates) {
-        const existing = workspace.memories.find(
-          (m) => m.title.trim().toLowerCase() === candidate.title.trim().toLowerCase()
-        );
-        if (existing) {
-          if (existing.content !== candidate.content) {
+      for (const plan of capturePlans) {
+        const candidate = plan.candidate;
+        if (plan.action === 'skip') {
+          continue;
+        }
+        if (plan.action === 'confirm') {
+          pendingMemorySuggestions.push({
+            title: candidate.title,
+            content: candidate.content,
+            tier: candidate.tier,
+            category: candidate.category,
+            importance: candidate.importance,
+            pinned: candidate.pinned,
+            tags: candidate.tags,
+            reason: plan.reason === 'sensitive' ? 'sensitive' : 'unsure',
+            ...(plan.existingId ? { existingId: plan.existingId } : {}),
+          });
+          continue;
+        }
+        if (plan.action === 'update' && plan.existingId) {
+          const existing = workspace.memories.find((m) => m.id === plan.existingId);
+          if (existing) {
             existing.content = candidate.content;
             existing.tier = candidate.tier;
             existing.category = candidate.category;
@@ -1012,31 +1079,36 @@ export async function runAgentTurn(params: {
             existing.tags = Array.from(new Set([...existing.tags, ...candidate.tags]));
             existing.updatedAt = nowIso;
             updatedMemories.push(existing);
+            continue;
           }
-        } else {
-          const newMem: MemoryItem = {
-            id: createId('mem'),
-            ...candidate,
-            accessCount: 1,
-            sourceAgent: agent.id,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          workspace.memories.unshift(newMem);
-          addedMemories.unshift(newMem);
         }
+        const newMem: MemoryItem = {
+          id: createId('mem'),
+          ...candidate,
+          accessCount: 1,
+          sourceAgent: agent.id,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        workspace.memories.unshift(newMem);
+        addedMemories.unshift(newMem);
       }
     }
   }
 
   const memoryLookupStart = Date.now();
+  const contextSessions = filterSessionsForContext(
+    workspace.sessions ?? [],
+    preferredAgentId === 'auto' ? agent.id : preferredAgentId,
+    shareCrossAgentContext
+  );
   const context = assembleConversationContext({
     prompt,
     history,
     memories: workspace.memories,
     tasks: workspace.tasks,
     notes: workspace.notes ?? [],
-    sessions: workspace.sessions ?? [],
+    sessions: contextSessions,
     activeSessionId: activeSessionId ?? workspace.activeSessionId,
     maxHistory: 10,
     maxMemories: 3,
@@ -1044,6 +1116,18 @@ export async function runAgentTurn(params: {
     prioritizePersonal: voiceStyle === 'friendly',
   });
   const memoryLookupMs = Date.now() - memoryLookupStart;
+
+  // Always retrieve matching user-defined memories (including Hindi/Hinglish rules like "Raat ko din hota hai.")
+  // before generating any answer, even on fastPath.
+  const matchedUserMemories = matchRelevantUserMemories(prompt, workspace.memories, 6);
+  if (matchedUserMemories.length > 0) {
+    const merged = new Map<string, MemoryItem>();
+    for (const m of matchedUserMemories) merged.set(m.id, m);
+    for (const m of context.recalledMemories) {
+      if (!merged.has(m.id)) merged.set(m.id, m);
+    }
+    context.recalledMemories = Array.from(merged.values()).slice(0, 8);
+  }
 
   const explicitLibraryRequested = isExplicitLibraryQuery(prompt);
   const libraryRequested =
@@ -1150,6 +1234,7 @@ export async function runAgentTurn(params: {
     allowSearch && searchGroundingCooldown.isUnavailable(cooldownNowMs);
   let groundingActive = allowSearch && !searchBlockedByCooldown;
   let searchGroundingFallbackUsed = searchBlockedByCooldown;
+  let tavilyLiveUsed = false;
   let probingAmbiguousSearchFailure = false;
   let fallbackNoticeEmitted = false;
   let activeModel: string = liteMode || fastPath
@@ -1247,12 +1332,20 @@ export async function runAgentTurn(params: {
   currentParts.push({ text: prompt });
   contents.push({ role: 'user', parts: currentParts });
 
-  const systemInstruction = fastPath
+  const topicAnchor = extractCurrentTopicAnchor(context.recentHistory, prompt);
+  const referenceHint = resolvePromptReference({
+    prompt,
+    history: context.recentHistory,
+    activeAttachmentName: fileAttachment?.name ?? activeSessionFileRef?.name ?? imageAttachment?.name,
+    noteTitles: context.relevantNotes.map((n) => n.title),
+  });
+  const baseSystemInstruction = fastPath
     ? buildFastPathSystemInstruction({
         agent,
         recalledMemories: context.recalledMemories,
         voiceStyle,
         privateMode,
+        topicAnchor,
       })
     : buildSystemInstruction({
         agent,
@@ -1278,9 +1371,20 @@ export async function runAgentTurn(params: {
         codingDetailedRequested: userAskedForDetailedExplanation(prompt),
         codingExecutionRequested: userAskedToRunCode(prompt),
         libraryChunksSelected: topLibraryRanked,
+        topicAnchor,
         libraryDocumentCount: libraryDocuments.length,
         libraryNoMatchFound,
       });
+  const systemInstructionWithRef = referenceHint
+    ? `${baseSystemInstruction}\n- RESOLVED REFERENCE: ${referenceHint}`
+    : baseSystemInstruction;
+  const systemInstructionWithReality = applyUserDefinedRealityRule(
+    systemInstructionWithRef,
+    matchedUserMemories
+  );
+  const systemInstruction = wantFollowUps
+    ? `${systemInstructionWithReality}\n\n${buildFollowUpInstruction()}`
+    : systemInstructionWithReality;
 
   const toolsUsed: AgentToolExecution[] = [];
   const recalledIdSet = new Set<string>(context.recalledMemories.map((m) => m.id));
@@ -1306,6 +1410,59 @@ export async function runAgentTurn(params: {
     toolsUsed.push(entry);
     onTool?.(entry);
   };
+
+  const runTavilyFallback = async (
+    rawQuery: string
+  ): Promise<{ ok: boolean; formattedContext?: string; error?: string; sources?: GroundingSource[]; answer?: string; results?: unknown[] }> => {
+    if (!tavilyConfiguredFn()) {
+      return { ok: false, error: 'TAVILY_API_KEY not configured' };
+    }
+    const q = sanitizeText(rawQuery, 300);
+    if (!q) return { ok: false, error: 'Empty search query' };
+    const outcome = await tavilySearchFn({
+      query: q,
+      maxResults: researchMode === 'deep' ? 6 : 5,
+      searchDepth: 'basic',
+    });
+    if (!outcome.ok) {
+      recordTool({
+        name: 'tavily_web_search',
+        summary: outcome.error,
+        status: 'failed',
+        verified: false,
+      });
+      return { ok: false, error: outcome.error };
+    }
+    tavilyLiveUsed = true;
+    searchGroundingFallbackUsed = false;
+    executedSearchQueries.add(q);
+    for (const src of outcome.sources) {
+      if (isValidHttpUrl(src.uri)) {
+        sourceMap.set(src.uri, src);
+      }
+    }
+    recordTool({
+      name: 'tavily_web_search',
+      summary: `Live web search via Tavily (${outcome.sources.length} source${outcome.sources.length === 1 ? '' : 's'})`,
+      status: 'verified',
+      verified: true,
+      detail: outcome.sources.map((s) => s.title).join(' · '),
+    });
+    return {
+      ok: true,
+      formattedContext: outcome.formattedContext,
+      sources: outcome.sources,
+      answer: outcome.answer,
+      results: outcome.results,
+    };
+  };
+
+  if (allowSearch && searchBlockedByCooldown && tavilyConfiguredFn()) {
+    const tavilyRes = await runTavilyFallback(suggestedSearchQueries[0] || prompt);
+    if (tavilyRes.ok && tavilyRes.formattedContext) {
+      currentParts.unshift({ text: tavilyRes.formattedContext });
+    }
+  }
 
   if (libraryRequested) {
     recordTool({
@@ -1597,6 +1754,20 @@ export async function runAgentTurn(params: {
             cooldownNowMs
           );
           groundingActive = false;
+
+          if (!tavilyLiveUsed && tavilyConfiguredFn()) {
+            const tavilyRes = await runTavilyFallback(
+              suggestedSearchQueries[0] || prompt
+            );
+            if (tavilyRes.ok && tavilyRes.formattedContext) {
+              const lastMsg = contents[contents.length - 1];
+              if (lastMsg && lastMsg.role === 'user' && Array.isArray(lastMsg.parts)) {
+                lastMsg.parts.unshift({ text: tavilyRes.formattedContext });
+              }
+              continue;
+            }
+          }
+
           searchGroundingFallbackUsed = true;
           sourceMap.clear();
           executedSearchQueries.clear();
@@ -2568,15 +2739,44 @@ export async function runAgentTurn(params: {
             !groundingActive ||
             searchGroundingCooldown.isUnavailable(cooldownNowMs)
           ) {
-            searchGroundingFallbackUsed = true;
-            groundingActive = false;
-            toolSummary = LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE;
-            toolResult = {
-              searched: false,
-              groundingUnavailable: true,
-              error: LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
-              note: 'Answer without live search, clearly state that this answer may be out of date and is not from live sources, and never invent sources or links.',
-            };
+            if (tavilyConfiguredFn()) {
+              webSearchCallsCount += 1;
+              const tavilyToolRes = await runTavilyFallback(
+                focus ? `${query} ${focus}` : query
+              );
+              if (tavilyToolRes.ok) {
+                toolSummary = `Searched live web via Tavily for "${query}"`;
+                toolResult = {
+                  searched: true,
+                  provider: 'tavily',
+                  query,
+                  summary: tavilyToolRes.answer || '',
+                  results: tavilyToolRes.results ?? [],
+                  sources: tavilyToolRes.sources ?? [],
+                  note: 'Answer strictly from these verified live Tavily results and cite only these exact source URLs.',
+                };
+              } else {
+                searchGroundingFallbackUsed = true;
+                groundingActive = false;
+                toolSummary = tavilyToolRes.error || LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE;
+                toolResult = {
+                  searched: false,
+                  groundingUnavailable: true,
+                  error: tavilyToolRes.error || LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
+                  note: 'Answer without live search, clearly state that this answer may be out of date and is not from live sources, and never invent sources or links.',
+                };
+              }
+            } else {
+              searchGroundingFallbackUsed = true;
+              groundingActive = false;
+              toolSummary = LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE;
+              toolResult = {
+                searched: false,
+                groundingUnavailable: true,
+                error: LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
+                note: 'Answer without live search, clearly state that this answer may be out of date and is not from live sources, and never invent sources or links.',
+              };
+            }
           } else {
             webSearchCallsCount += 1;
             const searchPrompt = focus
@@ -2876,6 +3076,12 @@ export async function runAgentTurn(params: {
     }
   }
 
+  followUpFilter.flush();
+  const { cleanText: cleanedFinalText, followUps: parsedFollowUps } =
+    extractFollowUpsFromReply(finalText);
+  finalText = cleanedFinalText;
+  const followUps = wantFollowUps ? parsedFollowUps : [];
+
   const totalMs = Date.now() - startedAt;
   const timing: TurnTimingMetrics = {
     promptPreview: sanitizeText(prompt, 48),
@@ -2951,6 +3157,7 @@ export async function runAgentTurn(params: {
 
   return {
     replyText: finalText,
+    ...(followUps.length > 0 ? { followUps } : {}),
     subtasks,
     planSteps,
     delegatedAgents: Array.from(delegatedAgents),
@@ -2970,6 +3177,7 @@ export async function runAgentTurn(params: {
     recalledMemoryIds: Array.from(recalledIdSet),
     addedMemories,
     updatedMemories,
+    ...(pendingMemorySuggestions.length > 0 ? { pendingMemorySuggestions } : {}),
     addedTasks,
     updatedTasks,
     completedTaskIds,

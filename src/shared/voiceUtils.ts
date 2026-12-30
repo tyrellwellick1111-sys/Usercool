@@ -1,6 +1,6 @@
 import type { VoiceLanguage, VoiceStyle } from './types.ts';
 
-export const VOICE_SILENCE_TIMEOUT_MS = 1500;
+export const VOICE_SILENCE_TIMEOUT_MS = 4000;
 export const VOICE_CANCEL_WINDOW_MS = 1000;
 export const MIN_VOICE_TRANSCRIPT_CHARS = 2;
 
@@ -278,16 +278,24 @@ export function resolveTtsUtteranceLang(
 export function sanitizeTextForSpeech(text: string, maxLength = 12000): string {
   return text
     .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
+    .replace(/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-*:?\s*$/gm, ' ')
+    .replace(/\{[^{}]{40,}\}/g, ' Details omitted. ')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt: string) => (alt ? ` ${alt} ` : ' '))
     .replace(/\[([^\]]+)\]\((?:https?:\/\/|mailto:|www\.)[^)]+\)/gi, '$1')
     .replace(/https?:\/\/[^\s<>()]+/gi, ' ')
     .replace(/\bwww\.[^\s<>()]+/gi, ' ')
+    .replace(/(?:\/[\w.-]+){2,}\/([\w.-]+)/g, '$1')
+    .replace(/\be\.g\.,?\s*/gi, 'for example ')
+    .replace(/\bi\.e\.,?\s*/gi, 'that is ')
+    .replace(/\betc\./gi, 'and so on')
+    .replace(/\bvs\./gi, 'versus')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
     .replace(/^\s{0,3}>\s?/gm, '')
     .replace(/^\s*[-*+]\s+/gm, '')
     .replace(/[\p{Extended_Pictographic}\uFE0F\u200D\u20E3]/gu, ' ')
     .replace(/\s*[—–]+\s*/g, ', ')
+    .replace(/\s*([।॥])\s*/g, '$1 ')
     .replace(/[*_~|#@$^=<>{}[\]\\•·]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()

@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FileDown,
   HelpCircle,
   ListPlus,
   RotateCcw,
@@ -21,6 +22,7 @@ import type {
   AgentId,
   AgentToolExecution,
   ChatMessage,
+  ChatMode,
   ConversationSession,
   ExecutionPlanStep,
   FileAttachment,
@@ -28,6 +30,7 @@ import type {
   NudgeKind,
   NudgeSettings,
   PendingAction,
+  PendingMemorySuggestion,
   ResearchMode,
   RoutingCategory,
   TaskItem,
@@ -47,6 +50,10 @@ import { MessageContent } from './MessageContent';
 import { QuickCaptureBar, type QuickCaptureResult } from './QuickCaptureBar';
 import { TodayPanel } from './TodayPanel';
 import { VoiceOrbBar } from './VoiceOrbBar';
+import { formatElapsedListeningTime } from '../shared/conversationUtils';
+import { filterSessionsForAgent } from '../shared/followUpAndAgentChatUtils';
+
+const CHAT_WINDOW_SIZE = 40;
 
 export interface StreamingProgress {
   agentName: string;
@@ -99,6 +106,7 @@ interface CommandViewProps {
   chatError: string | null;
   canRetryChat?: boolean;
   voiceStatus: VoiceStatus;
+  listeningElapsedSec?: number;
   micPermission: MicPermissionState;
   ttsFallbackActive: boolean;
   interimText: string;
@@ -112,9 +120,11 @@ interface CommandViewProps {
   privateMessages?: ChatMessage[];
   onClearPrivateMessages?: () => void;
   onSelectSession: (id: string) => void;
+  onNewSessionMode?: (mode: ChatMode) => void;
   onDeleteSession: (id: string) => void;
   onConsolidateSession: (id: string) => void;
   onSelectAgent: (id: AgentId | 'auto') => void;
+  showFollowUps?: boolean;
   onChangeResearchMode: (mode: ResearchMode) => void;
   onAttachFile: (file: FileAttachment | null) => void;
   onAttachmentError: (msg: string) => void;
@@ -130,6 +140,7 @@ interface CommandViewProps {
   onCancelPendingVoiceSend: () => void;
   onStopVoiceSession: () => void;
   onStopListening: () => void;
+  onStopListeningAndSend?: () => void;
   onSpeakMessage: (text: string, agentId: AgentId) => void;
   onPreviewVoice: () => void;
   onStopSpeaking: () => void;
@@ -162,6 +173,9 @@ interface CommandViewProps {
   onQuickCapture?: (
     payload: Extract<QuickCaptureSavePayload, { ok: true }>
   ) => Promise<QuickCaptureResult>;
+  onUpdateMemoryContent?: (id: string, content: string) => Promise<boolean>;
+  onDeleteMemoryItem?: (id: string) => Promise<boolean>;
+  onConfirmMemorySuggestion?: (suggestion: PendingMemorySuggestion) => Promise<boolean>;
   authFetch: AuthFetchFn;
 }
 
@@ -214,6 +228,7 @@ export function CommandView({
   chatError,
   canRetryChat = false,
   voiceStatus,
+  listeningElapsedSec = 0,
   micPermission,
   ttsFallbackActive,
   interimText,
@@ -227,9 +242,11 @@ export function CommandView({
   privateMessages = [],
   onClearPrivateMessages,
   onSelectSession,
+  onNewSessionMode,
   onDeleteSession,
   onConsolidateSession,
   onSelectAgent,
+  showFollowUps = true,
   onChangeResearchMode,
   onAttachFile,
   onAttachmentError,
@@ -245,6 +262,7 @@ export function CommandView({
   onCancelPendingVoiceSend,
   onStopVoiceSession,
   onStopListening,
+  onStopListeningAndSend,
   onSpeakMessage,
   onPreviewVoice,
   onStopSpeaking,
@@ -267,22 +285,82 @@ export function CommandView({
   onTurnOffNudgeKind,
   onOpenWeeklySummary,
   onQuickCapture,
+  onUpdateMemoryContent,
+  onDeleteMemoryItem,
+  onConfirmMemorySuggestion,
   authFetch,
 }: CommandViewProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pdfTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevMessageCountRef = useRef<number>(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [resolvingActionId, setResolvingActionId] = useState<string | null>(null);
   const [expandedWhyIds, setExpandedWhyIds] = useState<Record<string, boolean>>({});
-
-  const visibleMessages = privateMode ? privateMessages : activeSession.messages;
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [editingMemoryText, setEditingMemoryText] = useState('');
+  const [deletedMemoryIds, setDeletedMemoryIds] = useState<Record<string, boolean>>({});
+  const [resolvedSuggestions, setResolvedSuggestions] = useState<Record<string, 'saved' | 'skipped'>>({});
+  const [sessionModeFilter, setSessionModeFilter] = useState<'all' | ChatMode>('all');
+  const [pdfStatusId, setPdfStatusId] = useState<string | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState<number>(CHAT_WINDOW_SIZE);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    setVisibleLimit(CHAT_WINDOW_SIZE);
+  }, [activeSession.id, privateMode]);
+
+  useEffect(() => {
+    setSessionModeFilter('all');
+  }, [selectedAgentId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (pdfTimerRef.current) clearTimeout(pdfTimerRef.current);
+    };
+  }, []);
+
+  const visibleMessages = privateMode ? privateMessages : activeSession.messages;
+  const hiddenMessageCount = Math.max(0, visibleMessages.length - visibleLimit);
+  const renderedMessages = useMemo(
+    () =>
+      hiddenMessageCount > 0
+        ? visibleMessages.slice(hiddenMessageCount)
+        : visibleMessages,
+    [visibleMessages, hiddenMessageCount]
+  );
+
+  const agentSessions = useMemo(
+    () => filterSessionsForAgent(sessions, selectedAgentId),
+    [sessions, selectedAgentId]
+  );
+
+  const filteredSessions = useMemo(() => {
+    if (sessionModeFilter === 'all') return agentSessions;
+    return agentSessions.filter((s) => (s.chatMode ?? 'general') === sessionModeFilter);
+  }, [agentSessions, sessionModeFilter]);
+
+  useEffect(() => {
+    const countChanged = visibleMessages.length !== prevMessageCountRef.current;
+    prevMessageCountRef.current = visibleMessages.length;
+    bottomRef.current?.scrollIntoView({
+      behavior: countChanged ? 'smooth' : 'auto',
+      block: 'end',
+    });
   }, [visibleMessages.length, isSending, streamingState?.text]);
 
-  const pinnedMemories = memories.filter((m) => m.pinned).slice(0, 4);
-  const openTasks = tasks.filter((t) => t.status !== 'completed').slice(0, 5);
-  const enabledAgents = agents.filter((a) => a.enabled);
+  const pinnedMemories = useMemo(
+    () => memories.filter((m) => m.pinned).slice(0, 4),
+    [memories]
+  );
+  const openTasks = useMemo(
+    () => tasks.filter((t) => t.status !== 'completed').slice(0, 5),
+    [tasks]
+  );
+  const enabledAgents = useMemo(
+    () => agents.filter((a) => a.enabled),
+    [agents]
+  );
 
   const actionById = useMemo(() => {
     const map = new Map<string, PendingAction>();
@@ -308,7 +386,8 @@ export function CommandView({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      setTimeout(() => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
         setCopiedId((curr) => (curr === id ? null : curr));
       }, 1500);
     } catch {
@@ -380,6 +459,7 @@ export function CommandView({
       >
         <VoiceOrbBar
           status={voiceStatus}
+          listeningElapsedSec={listeningElapsedSec}
           isSending={isSending}
           voiceError={voiceError}
           micPermission={micPermission}
@@ -396,7 +476,7 @@ export function CommandView({
 
         {/* Thread & Agent Routing Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 md:px-4 py-2 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#0B0F17]">
-          <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <label htmlFor="session-select" className="sr-only">
               Active Conversation Thread
             </label>
@@ -404,14 +484,74 @@ export function CommandView({
               id="session-select"
               value={activeSession.id}
               onChange={(e) => onSelectSession(e.target.value)}
-              className="min-h-[38px] max-w-[130px] sm:max-w-[180px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#121822] text-xs font-medium text-slate-800 dark:text-slate-200 truncate focus-visible:outline-2 focus-visible:outline-blue-500"
+              className="min-h-[38px] max-w-[140px] sm:max-w-[190px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#121822] text-xs font-medium text-slate-800 dark:text-slate-200 truncate focus-visible:outline-2 focus-visible:outline-blue-500"
             >
-              {sessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.title}
-                </option>
-              ))}
+              {(filteredSessions.some((s) => s.id === activeSession.id)
+                ? filteredSessions
+                : [activeSession, ...filteredSessions]
+              ).map((s) => {
+                const modeTag =
+                  s.chatMode === 'coding'
+                    ? '[Code] '
+                    : s.chatMode === 'research'
+                      ? '[Research] '
+                      : '';
+                return (
+                  <option key={s.id} value={s.id}>
+                    {modeTag}
+                    {s.title}
+                  </option>
+                );
+              })}
             </select>
+
+            <div
+              role="group"
+              aria-label="Filter chats by mode"
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-[#121822] border border-slate-200 dark:border-slate-800"
+            >
+              {(['all', 'general', 'coding', 'research'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={sessionModeFilter === mode}
+                  onClick={() => setSessionModeFilter(mode)}
+                  className={`min-h-[30px] px-2 rounded-md text-[11px] font-medium capitalize transition-colors whitespace-nowrap ${
+                    sessionModeFilter === mode
+                      ? 'bg-white dark:bg-[#1E293B] text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+
+            {onNewSessionMode && (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onNewSessionMode('coding')}
+                  className="min-h-[34px] px-2 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 whitespace-nowrap"
+                >
+                  + Coding
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNewSessionMode('research')}
+                  className="min-h-[34px] px-2 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 whitespace-nowrap"
+                >
+                  + Research
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNewSessionMode('general')}
+                  className="min-h-[34px] px-2 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 whitespace-nowrap"
+                >
+                  + General
+                </button>
+              </div>
+            )}
 
             <button
               type="button"
@@ -576,7 +716,19 @@ export function CommandView({
               </div>
             )}
 
-            {visibleMessages.map((msg) => {
+            {hiddenMessageCount > 0 && (
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((prev) => prev + CHAT_WINDOW_SIZE)}
+                  className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                >
+                  Load earlier messages ({hiddenMessageCount} older)
+                </button>
+              </div>
+            )}
+
+            {renderedMessages.map((msg) => {
               const linkedActions = (msg.pendingActionIds ?? [])
                 .map((id) => actionById.get(id))
                 .filter((a): a is PendingAction => Boolean(a));
@@ -799,6 +951,167 @@ export function CommandView({
                       </div>
                     )}
 
+                    {msg.savedMemoryEvents && msg.savedMemoryEvents.length > 0 && (
+                      <div
+                        data-testid="saved-memory-banner"
+                        className="mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2"
+                      >
+                        {msg.savedMemoryEvents.map((ev) => {
+                          const liveMem = memories.find((m) => m.id === ev.id);
+                          const isRemoved = deletedMemoryIds[ev.id] || !liveMem;
+                          const isEditing = editingMemoryId === ev.id;
+                          return (
+                            <div
+                              key={`${ev.id}-${ev.action}`}
+                              className="p-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/8 text-xs space-y-1.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                  {isRemoved
+                                    ? `Removed from memory: ${ev.title}`
+                                    : ev.action === 'updated'
+                                      ? `Updated memory: ${ev.title}`
+                                      : `Saved to memory: ${ev.title}`}
+                                </span>
+                                {!isRemoved && !isEditing && (
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {onUpdateMemoryContent && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingMemoryId(ev.id);
+                                          setEditingMemoryText(liveMem?.content ?? ev.content);
+                                        }}
+                                        className="min-h-[26px] px-2 rounded-md border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 font-medium"
+                                      >
+                                        Edit
+                                      </button>
+                                    )}
+                                    {onDeleteMemoryItem && (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const ok = await onDeleteMemoryItem(ev.id);
+                                          if (ok) {
+                                            setDeletedMemoryIds((prev) => ({
+                                              ...prev,
+                                              [ev.id]: true,
+                                            }));
+                                          }
+                                        }}
+                                        className="min-h-[26px] px-2 rounded-md border border-red-500/35 text-red-700 dark:text-red-300 hover:bg-red-500/10 font-medium"
+                                      >
+                                        Delete
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                              {!isRemoved && !isEditing && (
+                                <p className="text-slate-700 dark:text-slate-300">
+                                  {liveMem?.content ?? ev.content}
+                                </p>
+                              )}
+                              {!isRemoved && isEditing && onUpdateMemoryContent && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={editingMemoryText}
+                                    onChange={(e) => setEditingMemoryText(e.target.value)}
+                                    aria-label={`Edit memory ${ev.title}`}
+                                    className="flex-1 min-w-[180px] min-h-[30px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const trimmed = editingMemoryText.trim();
+                                      if (!trimmed) return;
+                                      const ok = await onUpdateMemoryContent(ev.id, trimmed);
+                                      if (ok) setEditingMemoryId(null);
+                                    }}
+                                    className="min-h-[30px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingMemoryId(null)}
+                                    className="min-h-[30px] px-2 rounded-lg border border-slate-300 dark:border-slate-700"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {msg.pendingMemorySuggestions &&
+                      msg.pendingMemorySuggestions.length > 0 && (
+                        <div
+                          data-testid="memory-suggestion-banner"
+                          className="mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2"
+                        >
+                          {msg.pendingMemorySuggestions.map((sug, idx) => {
+                            const key = `${msg.id}-${idx}`;
+                            const state = resolvedSuggestions[key];
+                            if (state === 'skipped') return null;
+                            return (
+                              <div
+                                key={key}
+                                className="p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="font-semibold text-amber-800 dark:text-amber-200">
+                                    {state === 'saved'
+                                      ? `Saved to memory: ${sug.title}`
+                                      : sug.reason === 'sensitive'
+                                        ? `Save sensitive detail to memory? (${sug.title})`
+                                        : `Save this to memory? (${sug.title})`}
+                                  </div>
+                                  <p className="text-slate-700 dark:text-slate-300 truncate">
+                                    {sug.content}
+                                  </p>
+                                </div>
+                                {!state && onConfirmMemorySuggestion && (
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        const ok = await onConfirmMemorySuggestion(sug);
+                                        if (ok) {
+                                          setResolvedSuggestions((prev) => ({
+                                            ...prev,
+                                            [key]: 'saved',
+                                          }));
+                                        }
+                                      }}
+                                      className="min-h-[28px] px-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium"
+                                    >
+                                      Save
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setResolvedSuggestions((prev) => ({
+                                          ...prev,
+                                          [key]: 'skipped',
+                                        }))
+                                      }
+                                      className="min-h-[28px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                                    >
+                                      Skip
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
                     {msg.role === 'assistant' && (
                       <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
@@ -898,6 +1211,30 @@ export function CommandView({
                             <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
                             <span>Listen</span>
                           </button>
+
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setPdfStatusId(msg.id);
+                              const { downloadHindiTextPdf } = await import(
+                                '../utils/hindiPdfGenerator'
+                              );
+                              await downloadHindiTextPdf({
+                                title: activeSession.title || `Jarvis-${msg.agentName}`,
+                                content: msg.content,
+                                subtitle: `${msg.agentName} · ${new Date(msg.createdAt).toLocaleString('en-IN')}`,
+                              });
+                              if (pdfTimerRef.current) clearTimeout(pdfTimerRef.current);
+                              pdfTimerRef.current = setTimeout(() => {
+                                setPdfStatusId((curr) => (curr === msg.id ? null : curr));
+                              }, 1800);
+                            }}
+                            aria-label={`Download PDF of response from ${msg.agentName}`}
+                            className="min-h-[32px] px-2.5 py-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          >
+                            <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{pdfStatusId === msg.id ? 'Saved' : 'PDF'}</span>
+                          </button>
                         </div>
                       </div>
                     )}
@@ -974,6 +1311,33 @@ export function CommandView({
                       </div>
                     )}
                   </div>
+
+                  {showFollowUps &&
+                    msg.role === 'assistant' &&
+                    !isSending &&
+                    msg.id === visibleMessages[visibleMessages.length - 1]?.id &&
+                    msg.followUps &&
+                    msg.followUps.length > 0 && (
+                      <div
+                        data-testid="follow-up-suggestions"
+                        className="mt-2 flex flex-wrap items-center gap-1.5 max-w-[92%] md:max-w-[85%]"
+                      >
+                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-0.5">
+                          Follow up:
+                        </span>
+                        {msg.followUps.slice(0, 3).map((suggestion) => (
+                          <button
+                            key={suggestion}
+                            type="button"
+                            data-testid="follow-up-chip"
+                            onClick={() => onSubmitPrompt(suggestion)}
+                            className="min-h-[34px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#121822] hover:border-blue-500/60 hover:text-blue-600 dark:hover:text-blue-400 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors text-left"
+                          >
+                            {suggestion}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                 </article>
               );
             })}
@@ -1152,7 +1516,9 @@ export function CommandView({
                       aria-hidden="true"
                       className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"
                     />
-                    <span className="font-semibold shrink-0">Listening</span>
+                    <span className="font-semibold shrink-0 tabular-nums">
+                      Listening · {formatElapsedListeningTime(listeningElapsedSec)}
+                    </span>
                     <span className="truncate">
                       {interimText
                         ? `Heard: ${interimText}`
@@ -1161,15 +1527,28 @@ export function CommandView({
                           : 'Speak now (Hindi or English)...'}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={onStopVoiceSession}
-                    aria-label="Stop listening"
-                    className="min-h-[30px] px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium inline-flex items-center gap-1 shrink-0"
-                  >
-                    <Square className="w-3 h-3 fill-current" aria-hidden="true" />
-                    <span>Stop</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {onStopListeningAndSend && (
+                      <button
+                        type="button"
+                        onClick={onStopListeningAndSend}
+                        disabled={voiceStatus === 'listening' && !interimText.trim()}
+                        aria-label="Stop listening and send"
+                        className="min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-medium inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                        <span>Stop &amp; Send</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onStopVoiceSession}
+                      aria-label="Cancel listening"
+                      className="min-h-[30px] px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium inline-flex items-center gap-1 shrink-0"
+                    >
+                      <span>Cancel</span>
+                    </button>
+                  </div>
                 </div>
               )}
 

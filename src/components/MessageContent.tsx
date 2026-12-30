@@ -1,5 +1,5 @@
 import { Check, Copy, Download, FileCode2 } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { memo, useState } from 'react';
 import { parseFencedCodeBlockMeta } from '../shared/jarvisLogic';
 
 interface MessageContentProps {
@@ -154,7 +154,10 @@ function renderInlineFormatting(text: string, isUser: boolean): React.ReactNode[
   });
 }
 
-export function MessageContent({ content, isUser = false }: MessageContentProps) {
+export const MessageContent = memo(function MessageContent({
+  content,
+  isUser = false,
+}: MessageContentProps) {
   // Split fenced code blocks first
   const segments = content.split(/(```[\s\S]*?```)/g);
 
@@ -254,4 +257,4 @@ export function MessageContent({ content, isUser = false }: MessageContentProps)
       })}
     </div>
   );
-}
+});

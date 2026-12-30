@@ -4,6 +4,7 @@ import {
   type ProviderLastError,
   type ProviderStatusInfo,
 } from '../../src/shared/providerUtils.ts';
+import { applyUserDefinedRealityRule } from '../../src/shared/memoryRealityUtils.ts';
 import {
   createDailyQuotaTracker,
   type DailyQuotaTracker,
@@ -151,11 +152,13 @@ export function createGroqProvider(
 
       try {
         quotaTracker.recordCall(model);
-        const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
-        if (req.systemInstruction?.trim()) {
-          messages.push({ role: 'system', content: req.systemInstruction.trim() });
-        }
-        messages.push({ role: 'user', content: req.prompt });
+        const messages: Array<{ role: 'system' | 'user'; content: string }> = [
+          {
+            role: 'system',
+            content: applyUserDefinedRealityRule(req.systemInstruction),
+          },
+          { role: 'user', content: req.prompt },
+        ];
 
         const response = await fetchFn(GROQ_CHAT_COMPLETIONS_URL, {
           method: 'POST',

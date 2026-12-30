@@ -94,8 +94,10 @@ export function useVoiceEngine(options: {
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [ttsFallbackActive, setTtsFallbackActive] = useState(false);
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [listeningElapsedSec, setListeningElapsedSec] = useState(0);
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const manualSendRequestedRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
@@ -284,14 +286,24 @@ export function useVoiceEngine(options: {
       source.connect(analyser);
       const data = new Uint8Array(analyser.frequencyBinCount);
 
+      let lastEmitMs = 0;
+      let lastLevel = -1;
       const tick = () => {
-        analyser.getByteFrequencyData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i++) {
-          sum += data[i];
+        const now = performance.now();
+        if (now - lastEmitMs >= 100) {
+          analyser.getByteFrequencyData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) {
+            sum += data[i];
+          }
+          const avg = sum / Math.max(1, data.length);
+          const next = Math.min(1, avg / 96);
+          if (Math.abs(next - lastLevel) >= 0.04) {
+            lastLevel = next;
+            setAudioLevel(next);
+          }
+          lastEmitMs = now;
         }
-        const avg = sum / Math.max(1, data.length);
-        setAudioLevel(Math.min(1, avg / 96));
         rafRef.current = requestAnimationFrame(tick);
       };
       tick();
@@ -633,6 +645,7 @@ export function useVoiceEngine(options: {
   );
 
   const stopListening = useCallback(() => {
+    manualSendRequestedRef.current = false;
     suppressRecognitionRestartRef.current = true;
     clearSilenceTimer();
     if (recognitionRef.current) {
@@ -644,6 +657,7 @@ export function useVoiceEngine(options: {
       recognitionRef.current = null;
     }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      voiceSessionStoppedRef.current = true;
       mediaRecorderRef.current.stop();
     }
     stopMetering();
@@ -652,6 +666,26 @@ export function useVoiceEngine(options: {
       prev === 'listening' || prev === 'recording' ? 'idle' : prev
     );
   }, [clearSilenceTimer, stopMetering]);
+
+  const stopListeningAndSend = useCallback(() => {
+    clearSilenceTimer();
+    voiceSessionStoppedRef.current = false;
+    suppressRecognitionRestartRef.current = false;
+    manualSendRequestedRef.current = true;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore stop errors if already stopped
+      }
+      return;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+      return;
+    }
+    manualSendRequestedRef.current = false;
+  }, [clearSilenceTimer]);
 
   const speak = useCallback(
     async (
@@ -1469,14 +1503,16 @@ export function useVoiceEngine(options: {
 
         if (event.error === 'aborted') {
           if (
-            finishedBySilence &&
+            (finishedBySilence || manualSendRequestedRef.current) &&
             !voiceSessionStoppedRef.current &&
             !suppressRecognitionRestartRef.current &&
             latestTranscript.trim()
           ) {
+            manualSendRequestedRef.current = false;
             finalizeVoiceTranscript(latestTranscript);
             return;
           }
+          manualSendRequestedRef.current = false;
           setStatus((prev) =>
             prev === 'listening' || prev === 'recording' ? 'idle' : prev
           );
@@ -1502,9 +1538,11 @@ export function useVoiceEngine(options: {
         if (fallbackTriggered || hadError) {
           return;
         }
+        const wasManualSend = manualSendRequestedRef.current;
+        manualSendRequestedRef.current = false;
         if (
           voiceSessionStoppedRef.current ||
-          (!finishedBySilence && suppressRecognitionRestartRef.current)
+          (!finishedBySilence && !wasManualSend && suppressRecognitionRestartRef.current)
         ) {
           setStatus((prev) =>
             prev === 'listening' || prev === 'recording' ? 'idle' : prev
@@ -1540,6 +1578,19 @@ export function useVoiceEngine(options: {
   startLiveDictationRef.current = startLiveDictation;
 
   useEffect(() => {
+    if (status !== 'listening' && status !== 'recording') {
+      setListeningElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setListeningElapsedSec(0);
+    const id = setInterval(() => {
+      setListeningElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [status]);
+
+  useEffect(() => {
     return () => {
       stopVoiceSession();
     };
@@ -1548,6 +1599,7 @@ export function useVoiceEngine(options: {
   return {
     status,
     interimText,
+    listeningElapsedSec,
     pendingVoiceSend,
     audioLevel,
     voiceError,
@@ -1568,6 +1620,7 @@ export function useVoiceEngine(options: {
     cancelPendingVoiceSend,
     stopVoiceSession,
     stopListening,
+    stopListeningAndSend,
     speak,
     beginStreamingSpeech,
     pushStreamingSpeechDelta,

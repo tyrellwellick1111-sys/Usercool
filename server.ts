@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { normalizeNaturalTyposPreservingLiterals } from './src/shared/memoryCaptureUtils.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -63,6 +64,11 @@ import {
   recordNudgeFired,
   tryHandleWeeklySummaryCommand,
 } from './src/shared/proactiveUtils.ts';
+import {
+  getDefaultChatModeForAgent,
+  getDefaultSessionTitleForAgent,
+} from './src/shared/followUpAndAgentChatUtils.ts';
+import { isTavilyConfigured } from './server/tavilySearch.ts';
 import {
   evaluateQuotaGuard,
   resolveModelWithQuotaGuard,
@@ -285,9 +291,16 @@ async function startServer() {
     const scriptPolicy = IS_PROD
       ? "script-src 'self'"
       : "script-src 'self' 'unsafe-inline'";
+    const firebaseConnectOrigins = [
+      'https://firestore.googleapis.com',
+      'https://identitytoolkit.googleapis.com',
+      'https://securetoken.googleapis.com',
+      'https://firebase.googleapis.com',
+      'https://firebaseinstallations.googleapis.com',
+    ].join(' ');
     const connectPolicy = IS_PROD
-      ? "connect-src 'self'"
-      : "connect-src 'self' ws: wss:";
+      ? `connect-src 'self' ${firebaseConnectOrigins}`
+      : `connect-src 'self' ws: wss: ${firebaseConnectOrigins}`;
     res.setHeader(
       'Content-Security-Policy',
       [
@@ -701,6 +714,7 @@ async function startServer() {
     const snapshot: HealthStatusSnapshot = {
       ok: true,
       geminiConfigured: isGeminiConfigured(),
+      tavilyConfigured: isTavilyConfigured(),
       authConfigured: Boolean(envPass || claimedHash),
       liteMode,
       defaultFastModel: 'gemini-3.5-flash-lite',
@@ -825,8 +839,9 @@ async function startServer() {
     const targetSession =
       snapshot.sessions.find((s) => s.id === sessionId) ?? snapshot.sessions[0];
 
+    const routingPrompt = normalizeNaturalTyposPreservingLiterals(effectivePrompt);
     const routing = classifyAgentIntent(
-      effectivePrompt,
+      routingPrompt,
       preferredAgentId,
       snapshot.agents,
       { attachmentKind: fileAttachment?.kind }
@@ -972,14 +987,39 @@ async function startServer() {
           ? { searchQueries: turnResult.searchQueries }
           : {}),
         recalledMemoryIds: turnResult.recalledMemoryIds,
+        ...(turnResult.addedMemories.length > 0 || turnResult.updatedMemories.length > 0
+          ? {
+              savedMemoryEvents: [
+                ...turnResult.addedMemories.map((m) => ({
+                  id: m.id,
+                  title: m.title,
+                  content: m.content,
+                  action: 'saved' as const,
+                })),
+                ...turnResult.updatedMemories.map((m) => ({
+                  id: m.id,
+                  title: m.title,
+                  content: m.content,
+                  action: 'updated' as const,
+                })),
+              ],
+            }
+          : {}),
+        ...(turnResult.pendingMemorySuggestions?.length
+          ? { pendingMemorySuggestions: turnResult.pendingMemorySuggestions }
+          : {}),
         ...(turnResult.queuedActions.length > 0
           ? { pendingActionIds: turnResult.queuedActions.map((a) => a.id) }
           : {}),
+        ...(turnResult.followUps?.length ? { followUps: turnResult.followUps } : {}),
         createdAt: now,
       };
 
       session.messages.push(userMessage, assistantMsg);
-      if (session.messages.length === 3 && session.title === 'New Session') {
+      if (
+        session.messages.length === 3 &&
+        (session.title === 'New Session' || session.title.endsWith(' Chat'))
+      ) {
         session.title =
           effectivePrompt.slice(0, 36) + (effectivePrompt.length > 36 ? '...' : '');
       }
@@ -1273,6 +1313,7 @@ async function startServer() {
             ? { searchQueries: turnResult.searchQueries }
             : {}),
           recalledMemoryIds: turnResult.recalledMemoryIds,
+          ...(turnResult.followUps?.length ? { followUps: turnResult.followUps } : {}),
           createdAt: new Date().toISOString(),
         };
         res.json({
@@ -1509,6 +1550,7 @@ async function startServer() {
             ? { searchQueries: turnResult.searchQueries }
             : {}),
           recalledMemoryIds: turnResult.recalledMemoryIds,
+          ...(turnResult.followUps?.length ? { followUps: turnResult.followUps } : {}),
           createdAt: new Date().toISOString(),
         };
         let fileDeleteWarning: string | undefined;
@@ -2508,23 +2550,60 @@ async function startServer() {
   // Sessions CRUD
   app.post('/api/sessions', rateLimit(60), async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const title = sanitizeText(body.title, 64) || 'New Session';
+    const rawAgentId =
+      typeof body.agentId === 'string' && VALID_AGENT_IDS.has(body.agentId)
+        ? (body.agentId as AgentId | 'auto')
+        : null;
+    const rawMode = typeof body.chatMode === 'string' ? body.chatMode : '';
+    const chatMode: 'general' | 'coding' | 'research' =
+      rawMode === 'coding' || rawMode === 'research' || rawMode === 'general'
+        ? rawMode
+        : rawAgentId
+          ? getDefaultChatModeForAgent(rawAgentId)
+          : 'general';
+    const defaultAgentId: AgentId | 'auto' =
+      rawAgentId ??
+      (chatMode === 'coding'
+        ? 'coding'
+        : chatMode === 'research'
+          ? 'research'
+          : 'auto');
+    const defaultTitle = getDefaultSessionTitleForAgent(defaultAgentId);
+    const title = sanitizeText(body.title, 64) || defaultTitle;
 
     const { state, result } = await updateWorkspace((draft) => {
       const now = new Date().toISOString();
+      const targetAgentMeta = draft.agents.find((a) => a.id === defaultAgentId);
+      const welcomeAgentId: AgentId =
+        defaultAgentId === 'auto' ? 'orchestrator' : defaultAgentId;
+      const welcomeAgentName =
+        defaultAgentId === 'auto'
+          ? 'Jarvis Core'
+          : targetAgentMeta?.name ||
+            (defaultAgentId === 'coding'
+              ? 'Coding Agent'
+              : defaultAgentId === 'research'
+                ? 'Research Analyst'
+                : defaultAgentId === 'writer'
+                  ? 'Writing Agent'
+                  : 'Jarvis Agent');
+      const welcomeContent =
+        defaultAgentId === 'auto' || defaultAgentId === 'orchestrator'
+          ? 'Started a fresh conversation thread. Your persistent Memory Vault and open Tasks remain connected.'
+          : `Started a fresh ${welcomeAgentName} chat. Its chat list and history stay separate from other agents, while saved personal memory remains shared.`;
       const newSession: ConversationSession = {
         id: createId('session'),
         title,
-        activeAgentId: 'auto',
+        chatMode,
+        activeAgentId: defaultAgentId,
         messages: [
           {
             id: createId('msg'),
             role: 'assistant',
-            content:
-              'Started a fresh conversation thread. Your persistent Memory Vault and open Tasks remain connected.',
-            agentId: 'orchestrator',
-            agentName: 'Jarvis Core',
-            routingReason: 'Session started',
+            content: welcomeContent,
+            agentId: welcomeAgentId,
+            agentName: welcomeAgentName,
+            routingReason: `${welcomeAgentName} session started`,
             createdAt: now,
           },
         ],
@@ -2559,6 +2638,13 @@ async function startServer() {
         VALID_AGENT_IDS.has(body.activeAgentId)
       ) {
         existing.activeAgentId = body.activeAgentId as AgentId | 'auto';
+      }
+      if (
+        body.chatMode === 'general' ||
+        body.chatMode === 'coding' ||
+        body.chatMode === 'research'
+      ) {
+        existing.chatMode = body.chatMode;
       }
       existing.updatedAt = new Date().toISOString();
       return existing;
@@ -2803,6 +2889,12 @@ async function startServer() {
       }
       if (typeof body.liteMode === 'boolean') {
         draft.securitySettings.liteMode = body.liteMode;
+      }
+      if (typeof body.showFollowUps === 'boolean') {
+        draft.securitySettings.showFollowUps = body.showFollowUps;
+      }
+      if (typeof body.shareCrossAgentContext === 'boolean') {
+        draft.securitySettings.shareCrossAgentContext = body.shareCrossAgentContext;
       }
     });
 

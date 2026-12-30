@@ -17,6 +17,9 @@ services:
         sync: false
       - key: SESSION_SECRET
         sync: false
+      # Optional free-tier live web search fallback (1,000 credits/month, no credit card required)
+      - key: TAVILY_API_KEY
+        sync: false
       # Optional: uncomment only if you configure free-tier Groq runtime fallback
       # - key: GROQ_API_KEY
       #   sync: false
