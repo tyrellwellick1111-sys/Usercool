@@ -18,6 +18,10 @@ import {
   DEFAULT_NUDGE_SETTINGS,
   normalizeNudgeSettings,
 } from '../src/shared/proactiveUtils.ts';
+import {
+  DEFAULT_OPENROUTER_FREE_MODEL,
+  normalizeOpenRouterFreeModelId,
+} from '../src/shared/providerUtils.ts';
 import { sanitizePersistedUploadedFileRef } from '../src/shared/uploadUtils.ts';
 import type {
   AgentConfig,
@@ -179,6 +183,8 @@ function createInitialWorkspaceState(): WorkspaceState {
     requireMemoryApproval: false,
     allowWebGrounding: true,
     liteMode: false,
+    autoGroqFallback: false,
+    openRouterModel: DEFAULT_OPENROUTER_FREE_MODEL,
   };
 
   return {
@@ -420,6 +426,10 @@ export async function readWorkspace(): Promise<WorkspaceState> {
             ...parsed.securitySettings,
             requireExternalApproval: true,
             liteMode: Boolean(parsed.securitySettings.liteMode),
+            autoGroqFallback: Boolean(parsed.securitySettings.autoGroqFallback),
+            openRouterModel: normalizeOpenRouterFreeModelId(
+              parsed.securitySettings.openRouterModel
+            ),
           }
         : defaults.securitySettings,
       nudgeSettings: normalizeNudgeSettings(parsed.nudgeSettings),

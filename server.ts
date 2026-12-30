@@ -108,8 +108,19 @@ import {
   consolidateSessionMemories,
   getMemoryCacheStats,
   runAgentTurn,
+  runGroqFallbackTurn,
+  runOpenRouterFallbackTurn,
   searchMemoriesCached,
 } from './server/agentEngine.ts';
+import { createOpenRouterProvider } from './server/providers/openrouterProvider.ts';
+import { createDefaultProviderRegistry } from './server/providers/registry.ts';
+import {
+  DEFAULT_OPENROUTER_FREE_MODEL,
+  isGroqFallbackEligibleError,
+  isStrictFreeOpenRouterModel,
+  normalizeOpenRouterFreeModelId,
+  resolveRequestedChatProvider,
+} from './src/shared/providerUtils.ts';
 import {
   AutomationConfirmationError,
   AutomationValidationError,
@@ -209,7 +220,9 @@ function updateModelAndFallbackTelemetry(
   lastModelUsed = turnResult.modelUsed;
   const fallbackTool = turnResult.toolsUsed.find(
     (t) =>
-      t.name === 'model_quota_fallback' || t.name === 'web_grounding_fallback'
+      t.name === 'model_quota_fallback' ||
+      t.name === 'web_grounding_fallback' ||
+      t.name === 'provider_fallback_groq'
   );
   if (fallbackTool) {
     lastFallbackStatus = {
@@ -319,6 +332,12 @@ async function startServer() {
       ].join('; ')
     );
     next();
+  });
+
+  const openRouterProvider = createOpenRouterProvider();
+  const providerRegistry = createDefaultProviderRegistry({
+    getGeminiModel: () => lastModelUsed,
+    openRouterProvider,
   });
 
   uploadManager.startBackgroundCleanup();
@@ -716,6 +735,8 @@ async function startServer() {
     const snapshot: HealthStatusSnapshot = {
       ok: true,
       geminiConfigured: isGeminiConfigured(),
+      groqConfigured: Boolean(providerRegistry.getAdapter('groq')?.isConfigured()),
+      openRouterConfigured: openRouterProvider.isConfigured(),
       tavilyConfigured: isTavilyConfigured(),
       authConfigured: Boolean(envPass || claimedHash),
       liteMode,
@@ -744,6 +765,34 @@ async function startServer() {
       timestamp: new Date().toISOString(),
     };
     res.json(snapshot);
+  });
+
+  app.get('/api/providers', rateLimit(60), (_req, res) => {
+    res.json({
+      ok: true,
+      providers: providerRegistry.listStatuses(),
+    });
+  });
+
+  app.get('/api/providers/openrouter/models', rateLimit(30), async (req, res) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const [catalog, workspace] = await Promise.all([
+      openRouterProvider.fetchFreeModels({ forceRefresh }),
+      readWorkspace().catch(() => null),
+    ]);
+    const selectedModel = normalizeOpenRouterFreeModelId(
+      workspace?.securitySettings?.openRouterModel,
+      DEFAULT_OPENROUTER_FREE_MODEL
+    );
+    res.json({
+      ok: catalog.ok,
+      configured: openRouterProvider.isConfigured(),
+      selectedModel,
+      models: catalog.models,
+      fromCache: catalog.fromCache,
+      fetchedAt: catalog.fetchedAt,
+      ...(catalog.error ? { error: catalog.error } : {}),
+    });
   });
 
   app.get('/api/workspace', rateLimit(60), async (_req, res) => {
@@ -786,6 +835,14 @@ async function startServer() {
       ? (preferredRaw as AgentId | 'auto')
       : 'auto';
     const researchMode = normalizeResearchMode(body.researchMode);
+    const { requestedProvider, providerPrompt } = resolveRequestedChatProvider({
+      bodyProvider: body.provider,
+      prompt,
+    });
+    const requestedOpenRouterModelRaw =
+      typeof body.openRouterModel === 'string'
+        ? body.openRouterModel.trim()
+        : undefined;
 
     const ephemeralHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     if (privateMode && Array.isArray(body.ephemeralHistory)) {
@@ -881,8 +938,12 @@ async function startServer() {
 
     return {
       ok: true,
+      rawPrompt: prompt,
+      providerPrompt,
       effectivePrompt,
       preferredAgentId,
+      requestedProvider,
+      requestedOpenRouterModelRaw,
       researchMode,
       privateMode,
       clientNow,
@@ -979,6 +1040,7 @@ async function startServer() {
         planSteps: turnResult.planSteps,
         delegatedAgents: turnResult.delegatedAgents,
         modelUsed: turnResult.modelUsed,
+        provider: turnResult.provider ?? 'gemini',
         toolsUsed: turnResult.toolsUsed,
         sources: turnResult.sources,
         ...(turnResult.libraryCitations?.length
@@ -1039,6 +1101,7 @@ async function startServer() {
         toolsUsed: turnResult.toolsUsed.map((t) => t.name),
         delegatedAgents: turnResult.delegatedAgents,
         modelUsed: turnResult.modelUsed,
+        provider: turnResult.provider ?? 'gemini',
         durationMs: turnResult.durationMs,
         status: 'ok',
         createdAt: now,
@@ -1117,6 +1180,7 @@ async function startServer() {
         routingCategory: 'Task',
         whyTrace,
         modelUsed: 'local-command',
+        provider: 'local',
         fastPath: true,
         toolsUsed: weeklyOutcome.toolsUsed,
         sources: [],
@@ -1186,6 +1250,7 @@ async function startServer() {
       routingCategory: 'Task',
       whyTrace,
       modelUsed: 'local-command',
+      provider: 'local',
       fastPath: true,
       toolsUsed: outcome.toolsUsed,
       sources: [],
@@ -1219,10 +1284,161 @@ async function startServer() {
   }
 
   app.post('/api/chat', rateLimit(30), async (req, res) => {
+    let parseCtx: Awaited<ReturnType<typeof parseChatPayload>> | null = null;
     try {
       const ctx = await parseChatPayload(req);
       if (!ctx.ok) {
         res.status(ctx.errorStatus).json({ error: ctx.error });
+        return;
+      }
+      parseCtx = ctx;
+
+      const hasAttachment = Boolean(ctx.imageAttachment || ctx.fileAttachment);
+      const groqConfigured = Boolean(
+        providerRegistry.getAdapter('groq')?.isConfigured()
+      );
+      const openRouterConfigured = openRouterProvider.isConfigured();
+      const selectedOpenRouterModel =
+        ctx.requestedOpenRouterModelRaw ??
+        normalizeOpenRouterFreeModelId(
+          ctx.snapshot.securitySettings?.openRouterModel,
+          DEFAULT_OPENROUTER_FREE_MODEL
+        );
+      const autoGroqFallback = Boolean(
+        ctx.snapshot.securitySettings?.autoGroqFallback
+      );
+
+      if (ctx.requestedProvider === 'openrouter') {
+        if (
+          ctx.requestedOpenRouterModelRaw !== undefined &&
+          (!isStrictFreeOpenRouterModel(ctx.requestedOpenRouterModelRaw) ||
+            openRouterProvider.isKnownPaidModel(ctx.requestedOpenRouterModelRaw))
+        ) {
+          res.status(403).json({
+            error:
+              'Blocked: only OpenRouter models ending in ":free" are allowed. Paid models are never called.',
+            provider: 'openrouter',
+            errorKind: 'paid_approval_required',
+          });
+          return;
+        }
+        const orOut = await runOpenRouterFallbackTurn({
+          registry: providerRegistry,
+          prompt: ctx.providerPrompt,
+          model: selectedOpenRouterModel,
+          agent: ctx.activeAgent,
+          routingDecision: ctx.routing,
+          privateMode: ctx.privateMode,
+          hasAttachment,
+          now: ctx.clientNow,
+        });
+        if (!orOut.ok) {
+          res.status(orOut.statusCode).json({
+            error: orOut.error,
+            provider: 'openrouter',
+            errorKind: orOut.errorKind,
+          });
+          return;
+        }
+
+        const orTurn = orOut.turnResult;
+        updateModelAndFallbackTelemetry(orTurn);
+
+        const { state: updatedWorkspace, result: assistantMessage } =
+          await commitChatTurn({
+            targetSessionId: ctx.targetSession.id,
+            preferredAgentId: ctx.preferredAgentId,
+            effectivePrompt: ctx.effectivePrompt,
+            activeAgentId: ctx.activeAgent.id,
+            activeAgentName: ctx.activeAgent.name,
+            routingReason: ctx.routing.reason,
+            userMessage: ctx.userMessage,
+            turnResult: orTurn,
+          });
+
+        res.json({
+          message: assistantMessage,
+          workspace: updatedWorkspace,
+          provider: 'openrouter',
+          modelUsed: orTurn.modelUsed,
+          timing: orTurn.timing,
+        });
+        return;
+      }
+
+      if (ctx.requestedProvider === 'groq') {
+        const groqOut = await runGroqFallbackTurn({
+          registry: providerRegistry,
+          prompt: ctx.providerPrompt,
+          agent: ctx.activeAgent,
+          routingDecision: ctx.routing,
+          privateMode: ctx.privateMode,
+          hasAttachment,
+          allowTextOnlyInPrivateMode: true,
+          isAutoFallback: false,
+          now: ctx.clientNow,
+        });
+        if (!groqOut.ok) {
+          res.status(groqOut.statusCode).json({
+            error: groqOut.error,
+            provider: 'groq',
+            errorKind: groqOut.errorKind,
+          });
+          return;
+        }
+
+        const groqTurn = groqOut.turnResult;
+        updateModelAndFallbackTelemetry(groqTurn);
+
+        if (ctx.privateMode) {
+          const ephemeralAssistant: ChatMessage = {
+            id: createId('msg'),
+            role: 'assistant',
+            content: groqTurn.replyText,
+            agentId: ctx.activeAgent.id,
+            agentName: ctx.activeAgent.name,
+            ...(groqTurn.routingCategory
+              ? { routingCategory: groqTurn.routingCategory }
+              : {}),
+            routingReason: 'Private Mode · Groq text-only fallback',
+            ...(groqTurn.whyTrace ? { whyTrace: groqTurn.whyTrace } : {}),
+            subtasks: groqTurn.subtasks,
+            planSteps: groqTurn.planSteps,
+            delegatedAgents: groqTurn.delegatedAgents,
+            modelUsed: groqTurn.modelUsed,
+            provider: 'groq',
+            toolsUsed: groqTurn.toolsUsed,
+            sources: [],
+            recalledMemoryIds: [],
+            createdAt: new Date().toISOString(),
+          };
+          res.json({
+            message: ephemeralAssistant,
+            privateMode: true,
+            provider: 'groq',
+            timing: groqTurn.timing,
+          });
+          return;
+        }
+
+        const { state: updatedWorkspace, result: assistantMessage } =
+          await commitChatTurn({
+            targetSessionId: ctx.targetSession.id,
+            preferredAgentId: ctx.preferredAgentId,
+            effectivePrompt: ctx.effectivePrompt,
+            activeAgentId: ctx.activeAgent.id,
+            activeAgentName: ctx.activeAgent.name,
+            routingReason: ctx.routing.reason,
+            userMessage: ctx.userMessage,
+            turnResult: groqTurn,
+          });
+
+        res.json({
+          message: assistantMessage,
+          workspace: updatedWorkspace,
+          provider: 'groq',
+          timing: groqTurn.timing,
+        });
         return;
       }
 
@@ -1231,52 +1447,118 @@ async function startServer() {
         preferredAgentId: ctx.preferredAgentId,
         routingDecision: ctx.routing,
         privateMode: ctx.privateMode,
-        hasAttachment: Boolean(ctx.imageAttachment || ctx.fileAttachment),
+        hasAttachment,
         snapshot: ctx.snapshot,
         activeAgentId: ctx.activeAgent.id,
         activeAgentName: ctx.activeAgent.name,
         now: ctx.clientNow,
       });
 
-      if (!localTurn && !isGeminiConfigured()) {
-        res.status(503).json({
-          error:
-            'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to use Jarvis.',
-        });
-        return;
+      let turnResult: AgentTurnOutput;
+      if (localTurn) {
+        turnResult = localTurn;
+      } else if (!isGeminiConfigured()) {
+        if (autoGroqFallback && !ctx.privateMode && !hasAttachment && groqConfigured) {
+          const autoRes = await runGroqFallbackTurn({
+            registry: providerRegistry,
+            prompt: ctx.rawPrompt,
+            agent: ctx.activeAgent,
+            routingDecision: ctx.routing,
+            privateMode: false,
+            hasAttachment: false,
+            allowTextOnlyInPrivateMode: false,
+            isAutoFallback: true,
+            now: ctx.clientNow,
+          });
+          if (autoRes.ok) {
+            turnResult = autoRes.turnResult;
+          } else {
+            res.status(503).json({
+              error:
+                'GEMINI_API_KEY is not configured. Add it in Settings > Secrets or choose another connected provider.',
+              offerGroqFallback: !hasAttachment,
+              groqConfigured,
+              offerOpenRouterFallback: !ctx.privateMode && !hasAttachment,
+              openRouterConfigured,
+              openRouterModel: selectedOpenRouterModel,
+              fallbackReasonKind: 'not_connected',
+            });
+            return;
+          }
+        } else {
+          res.status(503).json({
+            error:
+              'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to use Jarvis.',
+            offerGroqFallback: !hasAttachment,
+            groqConfigured,
+            offerOpenRouterFallback: !ctx.privateMode && !hasAttachment,
+            openRouterConfigured,
+            openRouterModel: selectedOpenRouterModel,
+            fallbackReasonKind: 'not_connected',
+          });
+          return;
+        }
+      } else {
+        const historyForModel = ctx.privateMode
+          ? ctx.ephemeralHistory
+          : ctx.targetSession.messages.map((m) => ({
+              role: m.role,
+              content: m.content,
+            }));
+
+        const libraryData = await readLibrary();
+
+        try {
+          turnResult = await runAgentTurn({
+            agent: ctx.activeAgent,
+            prompt: ctx.effectivePrompt,
+            history: historyForModel,
+            workspace: ctx.snapshot,
+            activeSessionId: ctx.targetSession.id,
+            preferredAgentId: ctx.preferredAgentId,
+            routingDecision: ctx.routing,
+            researchMode: ctx.researchMode,
+            privateMode: ctx.privateMode,
+            imageAttachment: ctx.imageAttachment,
+            fileAttachment: ctx.fileAttachment,
+            libraryDocuments: libraryData.documents,
+            libraryChunks: libraryData.chunks,
+            now: ctx.clientNow,
+          });
+        } catch (geminiErr) {
+          const parsedErr = parseGeminiErrorDetails(geminiErr);
+          const groqEligibility = isGroqFallbackEligibleError(geminiErr, parsedErr.status);
+          if (
+            groqEligibility.eligible &&
+            autoGroqFallback &&
+            !ctx.privateMode &&
+            !hasAttachment &&
+            groqConfigured
+          ) {
+            const autoGroq = await runGroqFallbackTurn({
+              registry: providerRegistry,
+              prompt: ctx.rawPrompt,
+              agent: ctx.activeAgent,
+              routingDecision: ctx.routing,
+              privateMode: false,
+              hasAttachment: false,
+              allowTextOnlyInPrivateMode: false,
+              isAutoFallback: true,
+              now: ctx.clientNow,
+            });
+            if (autoGroq.ok) {
+              turnResult = autoGroq.turnResult;
+            } else {
+              throw geminiErr;
+            }
+          } else {
+            throw geminiErr;
+          }
+        }
       }
 
-      const historyForModel = ctx.privateMode
-        ? ctx.ephemeralHistory
-        : ctx.targetSession.messages.map((m) => ({
-            role: m.role,
-            content: m.content,
-          }));
-
-      const libraryData = localTurn
-        ? { documents: [], chunks: [] }
-        : await readLibrary();
-
-      const turnResult =
-        localTurn ??
-        (await runAgentTurn({
-          agent: ctx.activeAgent,
-          prompt: ctx.effectivePrompt,
-          history: historyForModel,
-          workspace: ctx.snapshot,
-          activeSessionId: ctx.targetSession.id,
-          preferredAgentId: ctx.preferredAgentId,
-          routingDecision: ctx.routing,
-          researchMode: ctx.researchMode,
-          privateMode: ctx.privateMode,
-          imageAttachment: ctx.imageAttachment,
-          fileAttachment: ctx.fileAttachment,
-          libraryDocuments: libraryData.documents,
-          libraryChunks: libraryData.chunks,
-          now: ctx.clientNow,
-        }));
-
       updateModelAndFallbackTelemetry(turnResult);
+      const answeredProvider = turnResult.provider ?? 'gemini';
 
       if (ctx.privateMode) {
         let fileDeleteWarning: string | undefined;
@@ -1305,6 +1587,7 @@ async function startServer() {
           planSteps: turnResult.planSteps,
           delegatedAgents: turnResult.delegatedAgents,
           modelUsed: turnResult.modelUsed,
+          provider: answeredProvider,
           toolsUsed: turnResult.toolsUsed,
           sources: turnResult.sources,
           ...(turnResult.libraryCitations?.length
@@ -1321,6 +1604,7 @@ async function startServer() {
         res.json({
           message: ephemeralAssistant,
           privateMode: true,
+          provider: answeredProvider,
           timing: turnResult.timing,
           ...(fileDeleteWarning ? { fileDeleteWarning } : {}),
         });
@@ -1342,13 +1626,28 @@ async function startServer() {
       res.json({
         message: assistantMessage,
         workspace: updatedWorkspace,
+        provider: answeredProvider,
         timing: turnResult.timing,
       });
     } catch (err) {
       const formatted = formatGeminiError(err, 'POST /api/chat');
+      const groqEligibility = isGroqFallbackEligibleError(err, formatted.status);
+      const hasAttachment = Boolean(
+        parseCtx?.ok && (parseCtx.imageAttachment || parseCtx.fileAttachment)
+      );
+      const isPrivate = Boolean(parseCtx?.ok && parseCtx.privateMode);
       res.status(formatted.status).json({
         error: formatted.message,
         isQuotaError: formatted.status === 429 && !formatted.isSearchGroundingUnavailable,
+        offerGroqFallback: !hasAttachment && groqEligibility.eligible,
+        groqConfigured: Boolean(providerRegistry.getAdapter('groq')?.isConfigured()),
+        offerOpenRouterFallback:
+          !isPrivate && !hasAttachment && groqEligibility.eligible,
+        openRouterConfigured: openRouterProvider.isConfigured(),
+        openRouterModel: normalizeOpenRouterFreeModelId(
+          parseCtx?.ok ? parseCtx.snapshot.securitySettings?.openRouterModel : undefined
+        ),
+        fallbackReasonKind: groqEligibility.kind,
       });
     }
   });
@@ -1361,14 +1660,287 @@ async function startServer() {
       }
     });
 
+    let parseCtx: Awaited<ReturnType<typeof parseChatPayload>> | null = null;
     try {
       const ctx = await parseChatPayload(req);
       if (!ctx.ok) {
         res.status(ctx.errorStatus).json({ error: ctx.error });
         return;
       }
+      parseCtx = ctx;
 
       const hasAttachment = Boolean(ctx.imageAttachment || ctx.fileAttachment);
+      const groqConfigured = Boolean(
+        providerRegistry.getAdapter('groq')?.isConfigured()
+      );
+      const openRouterConfigured = openRouterProvider.isConfigured();
+      const selectedOpenRouterModel =
+        ctx.requestedOpenRouterModelRaw ??
+        normalizeOpenRouterFreeModelId(
+          ctx.snapshot.securitySettings?.openRouterModel,
+          DEFAULT_OPENROUTER_FREE_MODEL
+        );
+      const autoGroqFallback = Boolean(
+        ctx.snapshot.securitySettings?.autoGroqFallback
+      );
+
+      if (ctx.requestedProvider === 'openrouter') {
+        if (ctx.privateMode) {
+          res.status(403).json({
+            error: 'Private Mode is ON: nothing is sent to OpenRouter.',
+            provider: 'openrouter',
+            errorKind: 'private_mode_blocked',
+          });
+          return;
+        }
+        if (hasAttachment) {
+          res.status(400).json({
+            error:
+              'Files and attachments stay on Gemini and are never sent to OpenRouter.',
+            provider: 'openrouter',
+            errorKind: 'private_mode_blocked',
+          });
+          return;
+        }
+        if (
+          !isStrictFreeOpenRouterModel(selectedOpenRouterModel) ||
+          openRouterProvider.isKnownPaidModel(selectedOpenRouterModel)
+        ) {
+          res.status(403).json({
+            error:
+              'Blocked: only OpenRouter models ending in ":free" are allowed. Paid models are never called.',
+            provider: 'openrouter',
+            errorKind: 'paid_approval_required',
+          });
+          return;
+        }
+        if (!openRouterConfigured) {
+          res.status(503).json({
+            error:
+              'OpenRouter is not configured yet. Add OPENROUTER_API_KEY in server secrets / Render environment variables.',
+            provider: 'openrouter',
+            errorKind: 'not_connected',
+          });
+          return;
+        }
+
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+
+        const sendOpenRouterEvent = (event: string, data: unknown) => {
+          if (res.writableEnded) return;
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+
+        sendOpenRouterEvent('start', {
+          agentId: ctx.activeAgent.id,
+          agentName: ctx.activeAgent.name,
+          routingCategory: ctx.routing.category,
+          routingReason: `OpenRouter (${selectedOpenRouterModel}, current chat text only)`,
+          subtasks: [],
+          planSteps: [],
+          modelUsed: selectedOpenRouterModel,
+          provider: 'openrouter',
+          fastPath: true,
+          privateMode: false,
+        });
+
+        const orOut = await runOpenRouterFallbackTurn({
+          registry: providerRegistry,
+          prompt: ctx.providerPrompt,
+          model: selectedOpenRouterModel,
+          agent: ctx.activeAgent,
+          routingDecision: ctx.routing,
+          privateMode: false,
+          hasAttachment: false,
+          now: ctx.clientNow,
+        });
+
+        if (controller.signal.aborted) {
+          res.end();
+          return;
+        }
+
+        if (!orOut.ok) {
+          sendOpenRouterEvent('error', {
+            status: orOut.statusCode,
+            provider: 'openrouter',
+            error: orOut.error,
+          });
+          res.end();
+          return;
+        }
+
+        const orTurn = orOut.turnResult;
+        updateModelAndFallbackTelemetry(orTurn);
+
+        for (const t of orTurn.toolsUsed) {
+          sendOpenRouterEvent('tool', t);
+        }
+        sendOpenRouterEvent('delta', { text: orTurn.replyText });
+
+        const { state: updatedWorkspace, result: assistantMessage } =
+          await commitChatTurn({
+            targetSessionId: ctx.targetSession.id,
+            preferredAgentId: ctx.preferredAgentId,
+            effectivePrompt: ctx.effectivePrompt,
+            activeAgentId: ctx.activeAgent.id,
+            activeAgentName: ctx.activeAgent.name,
+            routingReason: ctx.routing.reason,
+            userMessage: ctx.userMessage,
+            turnResult: orTurn,
+          });
+
+        sendOpenRouterEvent('done', {
+          message: assistantMessage,
+          workspace: updatedWorkspace,
+          provider: 'openrouter',
+          modelUsed: orTurn.modelUsed,
+          timing: orTurn.timing,
+        });
+        res.end();
+        return;
+      }
+
+      if (ctx.requestedProvider === 'groq') {
+        if (hasAttachment) {
+          res.status(400).json({
+            error:
+              'Attachments stay on Gemini. Remove the file or retry with Gemini to analyze files and images.',
+            provider: 'groq',
+            errorKind: 'private_mode_blocked',
+          });
+          return;
+        }
+        if (!groqConfigured) {
+          res.status(503).json({
+            error:
+              'Groq is not configured yet. Add GROQ_API_KEY in server secrets / Render environment variables.',
+            provider: 'groq',
+            errorKind: 'not_connected',
+          });
+          return;
+        }
+
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+
+        const sendGroqEvent = (event: string, data: unknown) => {
+          if (res.writableEnded) return;
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+
+        const groqModelName =
+          providerRegistry.getStatus('groq')?.model || 'openai/gpt-oss-20b';
+
+        sendGroqEvent('start', {
+          agentId: ctx.activeAgent.id,
+          agentName: ctx.activeAgent.name,
+          routingCategory: ctx.routing.category,
+          routingReason: ctx.privateMode
+            ? 'Private Mode · Groq text-only fallback'
+            : 'Groq fallback (current chat text only)',
+          subtasks: [],
+          planSteps: [],
+          modelUsed: groqModelName,
+          provider: 'groq',
+          fastPath: true,
+          privateMode: ctx.privateMode,
+        });
+
+        const groqOut = await runGroqFallbackTurn({
+          registry: providerRegistry,
+          prompt: ctx.providerPrompt,
+          agent: ctx.activeAgent,
+          routingDecision: ctx.routing,
+          privateMode: ctx.privateMode,
+          hasAttachment: false,
+          allowTextOnlyInPrivateMode: true,
+          isAutoFallback: false,
+          now: ctx.clientNow,
+        });
+
+        if (controller.signal.aborted) {
+          res.end();
+          return;
+        }
+
+        if (!groqOut.ok) {
+          sendGroqEvent('error', {
+            status: groqOut.statusCode,
+            provider: 'groq',
+            error: groqOut.error,
+          });
+          res.end();
+          return;
+        }
+
+        const groqTurn = groqOut.turnResult;
+        updateModelAndFallbackTelemetry(groqTurn);
+
+        for (const t of groqTurn.toolsUsed) {
+          sendGroqEvent('tool', t);
+        }
+        sendGroqEvent('delta', { text: groqTurn.replyText });
+
+        if (ctx.privateMode) {
+          const ephemeralAssistant: ChatMessage = {
+            id: createId('msg'),
+            role: 'assistant',
+            content: groqTurn.replyText,
+            agentId: ctx.activeAgent.id,
+            agentName: ctx.activeAgent.name,
+            ...(groqTurn.routingCategory
+              ? { routingCategory: groqTurn.routingCategory }
+              : {}),
+            routingReason: 'Private Mode · Groq text-only fallback',
+            ...(groqTurn.whyTrace ? { whyTrace: groqTurn.whyTrace } : {}),
+            subtasks: groqTurn.subtasks,
+            planSteps: groqTurn.planSteps,
+            delegatedAgents: groqTurn.delegatedAgents,
+            modelUsed: groqTurn.modelUsed,
+            provider: 'groq',
+            toolsUsed: groqTurn.toolsUsed,
+            sources: [],
+            recalledMemoryIds: [],
+            createdAt: new Date().toISOString(),
+          };
+          sendGroqEvent('done', {
+            message: ephemeralAssistant,
+            privateMode: true,
+            provider: 'groq',
+            timing: groqTurn.timing,
+          });
+          res.end();
+          return;
+        }
+
+        const { state: updatedWorkspace, result: assistantMessage } =
+          await commitChatTurn({
+            targetSessionId: ctx.targetSession.id,
+            preferredAgentId: ctx.preferredAgentId,
+            effectivePrompt: ctx.effectivePrompt,
+            activeAgentId: ctx.activeAgent.id,
+            activeAgentName: ctx.activeAgent.name,
+            routingReason: ctx.routing.reason,
+            userMessage: ctx.userMessage,
+            turnResult: groqTurn,
+          });
+
+        sendGroqEvent('done', {
+          message: assistantMessage,
+          workspace: updatedWorkspace,
+          provider: 'groq',
+          timing: groqTurn.timing,
+        });
+        res.end();
+        return;
+      }
+
       const localTurn = tryLocalTaskTurn({
         prompt: ctx.effectivePrompt,
         preferredAgentId: ctx.preferredAgentId,
@@ -1382,9 +1954,78 @@ async function startServer() {
       });
 
       if (!localTurn && !isGeminiConfigured()) {
+        if (autoGroqFallback && !ctx.privateMode && !hasAttachment && groqConfigured) {
+          const autoRes = await runGroqFallbackTurn({
+            registry: providerRegistry,
+            prompt: ctx.rawPrompt,
+            agent: ctx.activeAgent,
+            routingDecision: ctx.routing,
+            privateMode: false,
+            hasAttachment: false,
+            allowTextOnlyInPrivateMode: false,
+            isAutoFallback: true,
+            now: ctx.clientNow,
+          });
+          if (autoRes.ok) {
+            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            res.setHeader('Connection', 'keep-alive');
+            res.flushHeaders?.();
+            const groqTurn = autoRes.turnResult;
+            updateModelAndFallbackTelemetry(groqTurn);
+            res.write(
+              `event: start\ndata: ${JSON.stringify({
+                agentId: ctx.activeAgent.id,
+                agentName: ctx.activeAgent.name,
+                routingCategory: ctx.routing.category,
+                routingReason: 'Auto Groq fallback (current chat text only)',
+                subtasks: [],
+                planSteps: [],
+                modelUsed: groqTurn.modelUsed,
+                provider: 'groq',
+                fastPath: true,
+                privateMode: false,
+              })}\n\n`
+            );
+            for (const t of groqTurn.toolsUsed) {
+              res.write(`event: tool\ndata: ${JSON.stringify(t)}\n\n`);
+            }
+            res.write(
+              `event: delta\ndata: ${JSON.stringify({ text: groqTurn.replyText })}\n\n`
+            );
+            const { state: updatedWorkspace, result: assistantMessage } =
+              await commitChatTurn({
+                targetSessionId: ctx.targetSession.id,
+                preferredAgentId: ctx.preferredAgentId,
+                effectivePrompt: ctx.effectivePrompt,
+                activeAgentId: ctx.activeAgent.id,
+                activeAgentName: ctx.activeAgent.name,
+                routingReason: ctx.routing.reason,
+                userMessage: ctx.userMessage,
+                turnResult: groqTurn,
+              });
+            res.write(
+              `event: done\ndata: ${JSON.stringify({
+                message: assistantMessage,
+                workspace: updatedWorkspace,
+                provider: 'groq',
+                timing: groqTurn.timing,
+              })}\n\n`
+            );
+            res.end();
+            return;
+          }
+        }
+
         res.status(503).json({
           error:
             'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to use Jarvis.',
+          offerGroqFallback: !hasAttachment,
+          groqConfigured,
+          offerOpenRouterFallback: !ctx.privateMode && !hasAttachment,
+          openRouterConfigured,
+          openRouterModel: selectedOpenRouterModel,
+          fallbackReasonKind: 'not_connected',
         });
         return;
       }
@@ -1472,6 +2113,7 @@ async function startServer() {
         subtasks,
         planSteps,
         modelUsed: effectiveModel,
+        provider: localTurn ? 'local' : 'gemini',
         fastPath,
         ...(guardedModelResolution.notice
           ? { quotaGuardNotice: guardedModelResolution.notice }
@@ -1481,6 +2123,7 @@ async function startServer() {
       });
 
       let turnResult: AgentTurnOutput;
+      let anyGeminiDeltaSent = false;
       const keepaliveTimer = setInterval(() => {
         if (!res.writableEnded && !controller.signal.aborted) {
           res.write(': keepalive\n\n');
@@ -1501,35 +2144,89 @@ async function startServer() {
                 content: m.content,
               }));
 
-          turnResult = await runAgentTurn({
-            agent: ctx.activeAgent,
-            prompt: ctx.effectivePrompt,
-            history: historyForModel,
-            workspace: ctx.snapshot,
-            activeSessionId: ctx.targetSession.id,
-            preferredAgentId: ctx.preferredAgentId,
-            routingDecision: ctx.routing,
-            researchMode: ctx.researchMode,
-            privateMode: ctx.privateMode,
-            imageAttachment: ctx.imageAttachment,
-            fileAttachment: ctx.fileAttachment,
-            libraryDocuments: libraryData.documents,
-            libraryChunks: libraryData.chunks,
-            now: ctx.clientNow,
-            abortSignal: controller.signal,
-            onDelta: (deltaText) => {
-              sendEvent('delta', { text: deltaText });
-            },
-            onTool: (toolExec) => {
-              sendEvent('tool', toolExec);
-            },
-          });
+          try {
+            turnResult = await runAgentTurn({
+              agent: ctx.activeAgent,
+              prompt: ctx.effectivePrompt,
+              history: historyForModel,
+              workspace: ctx.snapshot,
+              activeSessionId: ctx.targetSession.id,
+              preferredAgentId: ctx.preferredAgentId,
+              routingDecision: ctx.routing,
+              researchMode: ctx.researchMode,
+              privateMode: ctx.privateMode,
+              imageAttachment: ctx.imageAttachment,
+              fileAttachment: ctx.fileAttachment,
+              libraryDocuments: libraryData.documents,
+              libraryChunks: libraryData.chunks,
+              now: ctx.clientNow,
+              abortSignal: controller.signal,
+              onDelta: (deltaText) => {
+                if (deltaText) anyGeminiDeltaSent = true;
+                sendEvent('delta', { text: deltaText });
+              },
+              onTool: (toolExec) => {
+                sendEvent('tool', toolExec);
+              },
+            });
+          } catch (geminiErr) {
+            const parsedErr = parseGeminiErrorDetails(geminiErr);
+            const groqEligibility = isGroqFallbackEligibleError(
+              geminiErr,
+              parsedErr.status
+            );
+            if (
+              !controller.signal.aborted &&
+              !anyGeminiDeltaSent &&
+              groqEligibility.eligible &&
+              autoGroqFallback &&
+              !ctx.privateMode &&
+              !hasAttachment &&
+              groqConfigured
+            ) {
+              const autoGroq = await runGroqFallbackTurn({
+                registry: providerRegistry,
+                prompt: ctx.rawPrompt,
+                agent: ctx.activeAgent,
+                routingDecision: ctx.routing,
+                privateMode: false,
+                hasAttachment: false,
+                allowTextOnlyInPrivateMode: false,
+                isAutoFallback: true,
+                now: ctx.clientNow,
+              });
+              if (autoGroq.ok) {
+                turnResult = autoGroq.turnResult;
+                sendEvent('start', {
+                  agentId: ctx.activeAgent.id,
+                  agentName: ctx.activeAgent.name,
+                  routingCategory: turnResult.routingCategory ?? ctx.routing.category,
+                  routingReason: 'Auto Groq fallback (current chat text only)',
+                  subtasks: [],
+                  planSteps: [],
+                  modelUsed: turnResult.modelUsed,
+                  provider: 'groq',
+                  fastPath: true,
+                  privateMode: false,
+                });
+                for (const t of turnResult.toolsUsed) {
+                  sendEvent('tool', t);
+                }
+                sendEvent('delta', { text: turnResult.replyText });
+              } else {
+                throw geminiErr;
+              }
+            } else {
+              throw geminiErr;
+            }
+          }
         }
       } finally {
         clearInterval(keepaliveTimer);
       }
 
       updateModelAndFallbackTelemetry(turnResult);
+      const answeredProvider = turnResult.provider ?? 'gemini';
 
       if (controller.signal.aborted) {
         res.end();
@@ -1552,6 +2249,7 @@ async function startServer() {
           planSteps: turnResult.planSteps,
           delegatedAgents: turnResult.delegatedAgents,
           modelUsed: turnResult.modelUsed,
+          provider: answeredProvider,
           toolsUsed: turnResult.toolsUsed,
           sources: turnResult.sources,
           ...(turnResult.libraryCitations?.length
@@ -1579,6 +2277,7 @@ async function startServer() {
         sendEvent('done', {
           message: ephemeralAssistant,
           privateMode: true,
+          provider: answeredProvider,
           timing: turnResult.timing,
           ...(fileDeleteWarning ? { fileDeleteWarning } : {}),
         });
@@ -1601,6 +2300,8 @@ async function startServer() {
       sendEvent('done', {
         message: assistantMessage,
         workspace: updatedWorkspace,
+        provider: answeredProvider,
+        modelUsed: turnResult.modelUsed,
         timing: turnResult.timing,
       });
       res.end();
@@ -1612,10 +2313,31 @@ async function startServer() {
         return;
       }
       const formatted = formatGeminiError(err, 'POST /api/chat/stream');
+      const groqEligibility = isGroqFallbackEligibleError(err, formatted.status);
+      const hasAttachment = Boolean(
+        parseCtx?.ok && (parseCtx.imageAttachment || parseCtx.fileAttachment)
+      );
+      const isPrivate = Boolean(parseCtx?.ok && parseCtx.privateMode);
+      const offerGroqFallback = !hasAttachment && groqEligibility.eligible;
+      const offerOpenRouterFallback =
+        !isPrivate && !hasAttachment && groqEligibility.eligible;
+      const groqConfigured = Boolean(
+        providerRegistry.getAdapter('groq')?.isConfigured()
+      );
+      const openRouterConfigured = openRouterProvider.isConfigured();
+      const openRouterModel = normalizeOpenRouterFreeModelId(
+        parseCtx?.ok ? parseCtx.snapshot.securitySettings?.openRouterModel : undefined
+      );
       if (!res.headersSent) {
         res.status(formatted.status).json({
           error: formatted.message,
           isQuotaError: formatted.status === 429 && !formatted.isSearchGroundingUnavailable,
+          offerGroqFallback,
+          groqConfigured,
+          offerOpenRouterFallback,
+          openRouterConfigured,
+          openRouterModel,
+          fallbackReasonKind: groqEligibility.kind,
         });
       } else if (!res.writableEnded) {
         res.write(
@@ -1623,6 +2345,12 @@ async function startServer() {
             status: formatted.status,
             isQuotaError: formatted.status === 429 && !formatted.isSearchGroundingUnavailable,
             error: formatted.message,
+            offerGroqFallback,
+            groqConfigured,
+            offerOpenRouterFallback,
+            openRouterConfigured,
+            openRouterModel,
+            fallbackReasonKind: groqEligibility.kind,
           })}\n\n`
         );
         res.end();
@@ -2904,6 +3632,22 @@ async function startServer() {
   // Security & Permission Guardrails
   app.patch('/api/security-settings', rateLimit(60), async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
+    let validatedOpenRouterModel: string | undefined;
+    if (body.openRouterModel !== undefined) {
+      if (
+        typeof body.openRouterModel !== 'string' ||
+        !isStrictFreeOpenRouterModel(body.openRouterModel) ||
+        openRouterProvider.isKnownPaidModel(body.openRouterModel)
+      ) {
+        res.status(400).json({
+          error:
+            'Only OpenRouter models ending in ":free" are allowed. Paid models are blocked.',
+        });
+        return;
+      }
+      validatedOpenRouterModel = body.openRouterModel.trim();
+    }
+
     const { state } = await updateWorkspace((draft) => {
       draft.securitySettings.requireExternalApproval = true;
       if (typeof body.requireMemoryApproval === 'boolean') {
@@ -2920,6 +3664,12 @@ async function startServer() {
       }
       if (typeof body.shareCrossAgentContext === 'boolean') {
         draft.securitySettings.shareCrossAgentContext = body.shareCrossAgentContext;
+      }
+      if (typeof body.autoGroqFallback === 'boolean') {
+        draft.securitySettings.autoGroqFallback = body.autoGroqFallback;
+      }
+      if (validatedOpenRouterModel !== undefined) {
+        draft.securitySettings.openRouterModel = validatedOpenRouterModel;
       }
     });
 

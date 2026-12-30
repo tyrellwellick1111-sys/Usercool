@@ -1,6 +1,7 @@
 import { buildFullBackupPayload, JARVIS_BACKUP_FORMAT, JARVIS_BACKUP_VERSION, type JarvisFullBackupPayload } from './backupUtils.ts';
 import { DEFAULT_NUDGE_SETTINGS, normalizeNudgeSettings } from './proactiveUtils.ts';
 import { DEFAULT_VOICE_SETTINGS } from './voiceUtils.ts';
+import { normalizeOpenRouterFreeModelId } from './providerUtils.ts';
 import type {
   AutomationRoutine,
   ChatMessage,
@@ -15,7 +16,7 @@ import type {
 } from './types.ts';
 
 const SECRET_KEY_RE =
-  /^(?:adminAuthHash|apiKey|api_key|geminiApiKey|groqApiKey|anthropicApiKey|xaiApiKey|passcode|password|secret|sessionToken|token|bearer)$/i;
+  /^(?:adminAuthHash|apiKey|api_key|geminiApiKey|groqApiKey|openRouterApiKey|openrouterApiKey|anthropicApiKey|xaiApiKey|passcode|password|secret|sessionToken|token|bearer)$/i;
 
 export const FIRESTORE_MAX_MEMORIES = 500;
 export const FIRESTORE_MAX_TASKS = 300;
@@ -185,6 +186,7 @@ function sanitizeMessageForCloud(msg: ChatMessage): Record<string, unknown> {
     agentName: clampString(msg.agentName, 80, 'Jarvis'),
     createdAt: clampString(msg.createdAt, 64, new Date().toISOString()),
     ...(msg.modelUsed ? { modelUsed: clampString(msg.modelUsed, 80) } : {}),
+    ...(msg.provider ? { provider: clampString(msg.provider, 24) } : {}),
     ...(msg.attachmentName ? { attachmentName: clampString(msg.attachmentName, 160) } : {}),
   });
 }
@@ -216,6 +218,10 @@ export function sanitizeSettingsForCloud(workspace: WorkspaceState, ownerId: str
     requireMemoryApproval: Boolean(workspace.securitySettings?.requireMemoryApproval),
     allowWebGrounding: workspace.securitySettings?.allowWebGrounding !== false,
     liteMode: Boolean(workspace.securitySettings?.liteMode),
+    autoGroqFallback: Boolean(workspace.securitySettings?.autoGroqFallback),
+    openRouterModel: normalizeOpenRouterFreeModelId(
+      workspace.securitySettings?.openRouterModel
+    ),
   };
   const nudgeSettings: NudgeSettings = normalizeNudgeSettings(
     workspace.nudgeSettings ?? DEFAULT_NUDGE_SETTINGS

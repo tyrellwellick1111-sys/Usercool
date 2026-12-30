@@ -5,6 +5,10 @@ import type {
 import { applyUserDefinedRealityRule } from '../../src/shared/memoryRealityUtils.ts';
 import { createGeminiProvider } from './geminiProvider.ts';
 import { createGroqProvider } from './groqProvider.ts';
+import {
+  createOpenRouterProvider,
+  type OpenRouterProviderAdapter,
+} from './openrouterProvider.ts';
 import { createClaudeProvider, createGrokProvider } from './stubProviders.ts';
 import type {
   ProviderAdapter,
@@ -82,7 +86,11 @@ export function createProviderRegistry(
         };
       }
 
-      if (req.privateMode && id !== 'gemini') {
+      if (
+        req.privateMode &&
+        id !== 'gemini' &&
+        !(id === 'groq' && req.allowTextOnlyInPrivateMode)
+      ) {
         return {
           ok: false,
           providerId: id,
@@ -105,6 +113,7 @@ export function createProviderRegistry(
           result.errorKind === 'rate_limit' ||
           result.errorKind === 'network' ||
           result.errorKind === 'timeout' ||
+          result.errorKind === 'outage' ||
           result.errorKind === 'not_connected' ||
           result.errorKind === 'disabled')
       ) {
@@ -121,12 +130,14 @@ export function createProviderRegistry(
 
 export function createDefaultProviderRegistry(options?: {
   getGeminiModel?: () => string;
+  openRouterProvider?: OpenRouterProviderAdapter;
 }): ProviderRegistry {
   return createProviderRegistry([
     createGeminiProvider({
       getModelFn: options?.getGeminiModel,
     }),
     createGroqProvider(),
+    options?.openRouterProvider ?? createOpenRouterProvider(),
     createClaudeProvider(),
     createGrokProvider(),
   ]);

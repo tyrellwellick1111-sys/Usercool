@@ -114,6 +114,18 @@ export interface SecuritySettings {
   liteMode?: boolean;
   showFollowUps?: boolean;
   shareCrossAgentContext?: boolean;
+  autoGroqFallback?: boolean;
+  openRouterModel?: string;
+}
+
+export interface OpenRouterFreeModel {
+  id: string;
+  name: string;
+  contextLength: number | null;
+  pricing: {
+    prompt: string;
+    completion: string;
+  };
 }
 
 export type FreeTierModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
@@ -315,6 +327,7 @@ export interface ChatMessage {
   planSteps?: ExecutionPlanStep[];
   delegatedAgents?: AgentId[];
   modelUsed?: string;
+  provider?: 'gemini' | 'groq' | 'openrouter' | 'claude' | 'grok' | 'local';
   toolsUsed?: AgentToolExecution[];
   sources?: GroundingSource[];
   libraryCitations?: LibraryCitation[];
@@ -347,6 +360,7 @@ export interface AgentRunRecord {
   toolsUsed: string[];
   delegatedAgents?: AgentId[];
   modelUsed?: string;
+  provider?: 'gemini' | 'groq' | 'openrouter' | 'claude' | 'grok' | 'local';
   durationMs: number;
   status: 'ok' | 'error';
   createdAt: string;
@@ -434,6 +448,8 @@ export interface ApiQuotaTelemetry {
 export interface HealthStatusSnapshot {
   ok: boolean;
   geminiConfigured: boolean;
+  groqConfigured?: boolean;
+  openRouterConfigured?: boolean;
   tavilyConfigured?: boolean;
   authConfigured: boolean;
   liteMode?: boolean;

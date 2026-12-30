@@ -7,6 +7,7 @@ import {
   Lock,
   Moon,
   Play,
+  RefreshCw,
   RotateCcw,
   Shield,
   SlidersHorizontal,
@@ -17,11 +18,16 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { CloudSyncCard } from './CloudSyncCard';
 import { PWAInstallControl } from './PWAInstallControl';
 import type { CloudSyncState } from '../hooks/useCloudSync';
 import type { RestoreBackupResult } from '../shared/backupUtils';
+import type { AuthFetchFn } from '../utils/chunkedUploader';
+import {
+  DEFAULT_OPENROUTER_FREE_MODEL,
+  isStrictFreeOpenRouterModel,
+} from '../shared/providerUtils';
 import { computeWorkspaceStats } from '../shared/jarvisLogic';
 import {
   clampSpeechPitch,
@@ -49,6 +55,7 @@ import {
 import type {
   NudgeKind,
   NudgeSettings,
+  OpenRouterFreeModel,
   PendingAction,
   SecuritySettings,
   TurnTimingMetrics,
@@ -94,6 +101,7 @@ interface SettingsViewProps {
     error?: string;
   }>;
   cloudSync?: CloudSyncState;
+  authFetch?: AuthFetchFn;
 }
 
 export function SettingsView({
@@ -120,10 +128,16 @@ export function SettingsView({
   onExportFullBackup,
   onRestoreFullBackup,
   cloudSync,
+  authFetch,
 }: SettingsViewProps) {
   const [confirmDeleteHistory, setConfirmDeleteHistory] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+  const [openRouterModels, setOpenRouterModels] = useState<OpenRouterFreeModel[]>([]);
+  const [openRouterConfigured, setOpenRouterConfigured] = useState(false);
+  const [openRouterLoading, setOpenRouterLoading] = useState(false);
+  const [openRouterError, setOpenRouterError] = useState<string | null>(null);
+  const [openRouterFetchedAt, setOpenRouterFetchedAt] = useState<string | null>(null);
   const [showDebugTiming, setShowDebugTiming] = useState(false);
   const [voiceListFilter, setVoiceListFilter] = useState<'all' | 'hi' | 'en'>('all');
   const [resettingVoice, setResettingVoice] = useState(false);
@@ -135,6 +149,48 @@ export function SettingsView({
   } | null>(null);
   const [migrationChecks, setMigrationChecks] = useState<Record<string, boolean>>({});
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadOpenRouterFreeModels = useCallback(
+    async (forceRefresh = false) => {
+      if (!authFetch) return;
+      setOpenRouterLoading(true);
+      setOpenRouterError(null);
+      try {
+        const res = await authFetch(
+          `/api/providers/openrouter/models${forceRefresh ? '?refresh=1' : ''}`
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          configured?: boolean;
+          models?: OpenRouterFreeModel[];
+          fetchedAt?: string | null;
+          error?: string;
+        };
+        if (typeof data.configured === 'boolean') {
+          setOpenRouterConfigured(data.configured);
+        }
+        const safeFreeModels = Array.isArray(data.models)
+          ? data.models.filter((m) => isStrictFreeOpenRouterModel(m.id, m.pricing))
+          : [];
+        setOpenRouterModels(safeFreeModels);
+        setOpenRouterFetchedAt(data.fetchedAt ?? null);
+        if (data.error) {
+          setOpenRouterError(data.error);
+        } else if (!res.ok) {
+          setOpenRouterError('Could not load OpenRouter :free model list.');
+        }
+      } catch {
+        setOpenRouterError('Network error loading OpenRouter :free models.');
+      } finally {
+        setOpenRouterLoading(false);
+      }
+    },
+    [authFetch]
+  );
+
+  useEffect(() => {
+    void loadOpenRouterFreeModels(false);
+  }, [loadOpenRouterFreeModels]);
   const stats = computeWorkspaceStats(
     workspace.memories,
     workspace.tasks,
@@ -962,6 +1018,145 @@ export function SettingsView({
               >
                 {securitySettings.shareCrossAgentContext ? 'Shared' : 'Isolated'}
               </button>
+            </div>
+
+            <div className="py-3 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  Automatic Groq fallback
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  OFF by default: when Gemini hits quota, rate limit, timeout, or outage, Jarvis offers a Groq button instead of switching automatically. Groq only ever receives the current chat text (never saved memories, files, attachments, live search, or Private Mode context).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                data-testid="auto-groq-fallback-switch"
+                aria-checked={Boolean(securitySettings.autoGroqFallback)}
+                onClick={() =>
+                  void onUpdateSecuritySettings({
+                    autoGroqFallback: !securitySettings.autoGroqFallback,
+                  })
+                }
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  securitySettings.autoGroqFallback
+                    ? 'border-emerald-600/40 bg-emerald-600/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {securitySettings.autoGroqFallback ? 'Auto ON' : 'Manual (OFF)'}
+              </button>
+            </div>
+
+            <div className="py-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 inline-flex items-center gap-2">
+                    <span>OpenRouter (:free models only)</span>
+                    <span
+                      data-testid="openrouter-status-badge"
+                      className={`px-1.5 py-0.5 rounded border text-[11px] font-medium ${
+                        openRouterConfigured
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      {openRouterConfigured
+                        ? 'Key Configured'
+                        : 'Set OPENROUTER_API_KEY'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Pick any model ending in <code className="font-mono">:free</code> loaded from OpenRouter. Paid models are strictly blocked. Saved memories, uploaded files, and Private Mode sessions are never sent to OpenRouter.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="refresh-openrouter-models-button"
+                  onClick={() => void loadOpenRouterFreeModels(true)}
+                  disabled={openRouterLoading || !authFetch}
+                  className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-violet-500/60 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${openRouterLoading ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {openRouterLoading ? 'Loading...' : 'Refresh :free list'}
+                  </span>
+                </button>
+              </div>
+
+              {(() => {
+                const currentSelected = isStrictFreeOpenRouterModel(
+                  securitySettings.openRouterModel
+                )
+                  ? String(securitySettings.openRouterModel).trim()
+                  : DEFAULT_OPENROUTER_FREE_MODEL;
+                const optionModels = openRouterModels.some(
+                  (m) => m.id === currentSelected
+                )
+                  ? openRouterModels
+                  : [
+                      {
+                        id: currentSelected,
+                        name: `${currentSelected} (saved)`,
+                        contextLength: null,
+                        pricing: { prompt: '0', completion: '0' },
+                      },
+                      ...openRouterModels,
+                    ];
+                return (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="openrouter-free-model-select"
+                      className="sr-only"
+                    >
+                      OpenRouter free model
+                    </label>
+                    <select
+                      id="openrouter-free-model-select"
+                      data-testid="openrouter-free-model-select"
+                      value={currentSelected}
+                      onChange={(e) => {
+                        const chosen = e.target.value;
+                        if (!isStrictFreeOpenRouterModel(chosen)) return;
+                        void onUpdateSecuritySettings({ openRouterModel: chosen });
+                        setSettingsNotice(`OpenRouter :free model set to ${chosen}`);
+                      }}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0d121a] text-xs font-mono text-slate-800 dark:text-slate-100"
+                    >
+                      {optionModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} — {m.id}
+                          {m.contextLength
+                            ? ` (${Math.round(m.contextLength / 1000)}K ctx)`
+                            : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>
+                        Loaded {openRouterModels.length} strict{' '}
+                        <code className="font-mono">:free</code> model
+                        {openRouterModels.length === 1 ? '' : 's'}
+                        {openRouterFetchedAt
+                          ? ` · Updated ${new Date(openRouterFetchedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}`
+                          : ''}
+                      </span>
+                      {openRouterError && (
+                        <span className="text-amber-700 dark:text-amber-300">
+                          {openRouterError}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {onTogglePrivateMode && (

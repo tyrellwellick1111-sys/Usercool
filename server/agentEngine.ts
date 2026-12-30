@@ -21,6 +21,15 @@ import {
   shouldGenerateFollowUps,
 } from '../src/shared/followUpAndAgentChatUtils.ts';
 import { resolvePromptReference } from '../src/shared/localAppCommands.ts';
+import {
+  buildGroqSafeChatPayload,
+  buildOpenRouterSafeChatPayload,
+  DEFAULT_OPENROUTER_FREE_MODEL,
+  isStrictFreeOpenRouterModel,
+  type AIProviderId,
+  type ProviderErrorKind,
+} from '../src/shared/providerUtils.ts';
+import type { ProviderRegistry } from './providers/registry.ts';
 import { isTavilyConfigured, searchTavily } from './tavilySearch.ts';
 import {
   assembleConversationContext,
@@ -838,6 +847,7 @@ export interface AgentTurnOutput {
   routingCategory?: RoutingCategory;
   whyTrace?: TurnWhyTrace;
   modelUsed: string;
+  provider?: AIProviderId | 'local';
   fastPath: boolean;
   toolsUsed: AgentToolExecution[];
   sources: GroundingSource[];
@@ -990,6 +1000,7 @@ export async function runAgentTurn(params: {
       routingCategory,
       whyTrace,
       modelUsed: 'local-command',
+      provider: 'local',
       fastPath: true,
       toolsUsed: [],
       sources: [],
@@ -3310,6 +3321,7 @@ export async function runAgentTurn(params: {
     routingCategory,
     whyTrace,
     modelUsed: activeModel,
+    provider: 'gemini',
     fastPath,
     toolsUsed,
     sources: dedupeGroundingSources(Array.from(sourceMap.values()), 10),
@@ -3332,6 +3344,317 @@ export async function runAgentTurn(params: {
     queuedActions,
     durationMs: totalMs,
     timing,
+  };
+}
+
+export async function runGroqFallbackTurn(params: {
+  registry: ProviderRegistry;
+  prompt: string;
+  agent: AgentConfig;
+  routingDecision?: RoutingDecision;
+  privateMode?: boolean;
+  hasAttachment?: boolean;
+  allowTextOnlyInPrivateMode?: boolean;
+  isAutoFallback?: boolean;
+  now?: Date;
+}): Promise<
+  | { ok: true; turnResult: AgentTurnOutput }
+  | {
+      ok: false;
+      statusCode: number;
+      errorKind: ProviderErrorKind;
+      error: string;
+    }
+> {
+  const startedAt = Date.now();
+  const {
+    registry,
+    prompt,
+    agent,
+    routingDecision,
+    privateMode = false,
+    hasAttachment = false,
+    allowTextOnlyInPrivateMode = false,
+    isAutoFallback = false,
+  } = params;
+
+  if (hasAttachment) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorKind: 'private_mode_blocked',
+      error:
+        'Attachments stay on Gemini. Remove the file or retry with Gemini to analyze files and images.',
+    };
+  }
+
+  if (privateMode && !allowTextOnlyInPrivateMode) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorKind: 'private_mode_blocked',
+      error:
+        'Automatic Groq fallback is off in Private Mode. Use the button to send only your current chat text.',
+    };
+  }
+
+  const safePayload = buildGroqSafeChatPayload({
+    prompt,
+    agentName: agent.name,
+    privateMode,
+    allowTextOnlyInPrivateMode,
+  });
+  if (!safePayload.prompt) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorKind: 'unknown',
+      error: 'Please enter a message to send to Groq.',
+    };
+  }
+
+  const res = await registry.askProvider('groq', safePayload);
+  if (!res.ok) {
+    return {
+      ok: false,
+      statusCode: res.statusCode,
+      errorKind: res.errorKind,
+      error: res.error,
+    };
+  }
+
+  const totalMs = Math.max(1, Date.now() - startedAt);
+  const routingCategory: RoutingCategory =
+    routingDecision?.category ?? routingCategoryFromAgentId(agent.id);
+  const toolExec: AgentToolExecution = {
+    name: 'provider_fallback_groq',
+    summary: isAutoFallback
+      ? 'Auto-switched to Groq (current chat text only)'
+      : 'Answered via Groq fallback (current chat text only)',
+    status: 'verified',
+    verified: true,
+    detail: `Provider: Groq · Model: ${res.model} · No saved memories, files, or history sent`,
+    agentId: agent.id,
+  };
+  const whyTrace = buildRealTurnWhyTrace({
+    routingCategory,
+    agentId: agent.id,
+    agentName: agent.name,
+    routingReason: routingDecision?.reason ?? 'Groq fallback (current chat text only)',
+    matchedSignals: routingDecision?.matchedSignals,
+    fastPath: true,
+    modelUsed: res.model,
+    recalledMemoryCount: 0,
+    memoryLookupMs: 0,
+    toolsUsed: [toolExec],
+    geminiCallCount: 0,
+    durationMs: totalMs,
+    fallbackUsed: true,
+    fallbackReason: toolExec.summary,
+  });
+
+  const timing: TurnTimingMetrics = {
+    promptPreview: sanitizeText(safePayload.prompt, 48),
+    agentId: agent.id,
+    modelUsed: res.model,
+    fastPath: true,
+    memoryLookupMs: 0,
+    memoryCacheHit: false,
+    planningMs: 0,
+    geminiCalls: [],
+    firstTokenMs: totalMs,
+    speechStartMs: null,
+    totalMs,
+    recalledMemoryCount: 0,
+    historyCount: 0,
+    timestamp: new Date().toISOString(),
+  };
+
+  return {
+    ok: true,
+    turnResult: {
+      replyText: res.text || 'Groq returned an empty response.',
+      subtasks: [],
+      planSteps: [],
+      delegatedAgents: [],
+      routingCategory,
+      whyTrace,
+      modelUsed: res.model,
+      provider: 'groq',
+      fastPath: true,
+      toolsUsed: [toolExec],
+      sources: [],
+      recalledMemoryIds: [],
+      addedMemories: [],
+      updatedMemories: [],
+      addedTasks: [],
+      updatedTasks: [],
+      completedTaskIds: [],
+      deletedTaskIds: [],
+      addedNotes: [],
+      queuedActions: [],
+      durationMs: totalMs,
+      timing,
+    },
+  };
+}
+
+export async function runOpenRouterFallbackTurn(params: {
+  registry: ProviderRegistry;
+  prompt: string;
+  model?: string;
+  agent: AgentConfig;
+  routingDecision?: RoutingDecision;
+  privateMode?: boolean;
+  hasAttachment?: boolean;
+  now?: Date;
+}): Promise<
+  | { ok: true; turnResult: AgentTurnOutput }
+  | {
+      ok: false;
+      statusCode: number;
+      errorKind: ProviderErrorKind;
+      error: string;
+    }
+> {
+  const startedAt = Date.now();
+  const {
+    registry,
+    prompt,
+    model,
+    agent,
+    routingDecision,
+    privateMode = false,
+    hasAttachment = false,
+  } = params;
+
+  if (privateMode) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorKind: 'private_mode_blocked',
+      error: 'Private Mode is ON: nothing is sent to OpenRouter.',
+    };
+  }
+
+  if (hasAttachment) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorKind: 'private_mode_blocked',
+      error:
+        'Files and attachments stay on Gemini and are never sent to OpenRouter.',
+    };
+  }
+
+  const candidateModel =
+    String(model ?? '').trim() || DEFAULT_OPENROUTER_FREE_MODEL;
+  if (!isStrictFreeOpenRouterModel(candidateModel)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorKind: 'paid_approval_required',
+      error:
+        'Blocked: only OpenRouter models ending in ":free" are allowed. Paid models are never called.',
+    };
+  }
+
+  const safePayload = buildOpenRouterSafeChatPayload({
+    prompt,
+    model: candidateModel,
+    agentName: agent.name,
+  });
+  if (!safePayload.prompt) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorKind: 'unknown',
+      error: 'Please enter a message to send to OpenRouter.',
+    };
+  }
+
+  const res = await registry.askProvider('openrouter', safePayload);
+  if (!res.ok) {
+    return {
+      ok: false,
+      statusCode: res.statusCode,
+      errorKind: res.errorKind,
+      error: res.error,
+    };
+  }
+
+  const totalMs = Math.max(1, Date.now() - startedAt);
+  const routingCategory: RoutingCategory =
+    routingDecision?.category ?? routingCategoryFromAgentId(agent.id);
+  const toolExec: AgentToolExecution = {
+    name: 'provider_fallback_openrouter',
+    summary: `Answered via OpenRouter (${res.model})`,
+    status: 'verified',
+    verified: true,
+    detail: `Provider: OpenRouter · Model: ${res.model} · Free-only (:free) · No saved memories, files, or Private Mode data sent`,
+    agentId: agent.id,
+  };
+  const whyTrace = buildRealTurnWhyTrace({
+    routingCategory,
+    agentId: agent.id,
+    agentName: agent.name,
+    routingReason:
+      routingDecision?.reason ?? `OpenRouter (:free model: ${res.model})`,
+    matchedSignals: routingDecision?.matchedSignals,
+    fastPath: true,
+    modelUsed: res.model,
+    recalledMemoryCount: 0,
+    memoryLookupMs: 0,
+    toolsUsed: [toolExec],
+    geminiCallCount: 0,
+    durationMs: totalMs,
+    fallbackUsed: true,
+    fallbackReason: toolExec.summary,
+  });
+
+  const timing: TurnTimingMetrics = {
+    promptPreview: sanitizeText(safePayload.prompt, 48),
+    agentId: agent.id,
+    modelUsed: res.model,
+    fastPath: true,
+    memoryLookupMs: 0,
+    memoryCacheHit: false,
+    planningMs: 0,
+    geminiCalls: [],
+    firstTokenMs: totalMs,
+    speechStartMs: null,
+    totalMs,
+    recalledMemoryCount: 0,
+    historyCount: 0,
+    timestamp: new Date().toISOString(),
+  };
+
+  return {
+    ok: true,
+    turnResult: {
+      replyText: res.text || 'OpenRouter returned an empty response.',
+      subtasks: [],
+      planSteps: [],
+      delegatedAgents: [],
+      routingCategory,
+      whyTrace,
+      modelUsed: res.model,
+      provider: 'openrouter',
+      fastPath: true,
+      toolsUsed: [toolExec],
+      sources: [],
+      recalledMemoryIds: [],
+      addedMemories: [],
+      updatedMemories: [],
+      addedTasks: [],
+      updatedTasks: [],
+      completedTaskIds: [],
+      deletedTaskIds: [],
+      addedNotes: [],
+      queuedActions: [],
+      durationMs: totalMs,
+      timing,
+    },
   };
 }
 

@@ -53,6 +53,7 @@ import { TodayPanel } from './TodayPanel';
 import { VoiceOrbBar } from './VoiceOrbBar';
 import { formatElapsedListeningTime } from '../shared/conversationUtils';
 import { filterSessionsForAgent } from '../shared/followUpAndAgentChatUtils';
+import { formatProviderBadgeLabel } from '../shared/providerUtils';
 
 const CHAT_WINDOW_SIZE = 40;
 
@@ -63,6 +64,7 @@ export interface StreamingProgress {
   subtasks: string[];
   planSteps?: ExecutionPlanStep[];
   modelUsed?: string;
+  provider?: ChatMessage['provider'];
   toolsUsed: AgentToolExecution[];
   text: string;
 }
@@ -106,6 +108,11 @@ interface CommandViewProps {
   consolidateNotice: string | null;
   chatError: string | null;
   canRetryChat?: boolean;
+  canUseGroqFallback?: boolean;
+  groqFallbackConfigured?: boolean;
+  canUseOpenRouterFallback?: boolean;
+  openRouterFallbackConfigured?: boolean;
+  openRouterModel?: string;
   voiceStatus: VoiceStatus;
   listeningElapsedSec?: number;
   micPermission: MicPermissionState;
@@ -131,6 +138,8 @@ interface CommandViewProps {
   onAttachmentError: (msg: string) => void;
   onSubmitPrompt: (overridePrompt?: string) => void;
   onRetryChat?: () => void;
+  onRetryWithGroq?: () => void;
+  onRetryWithOpenRouter?: () => void;
   onSaveResearchToMemory?: (msg: ChatMessage) => void;
   onSaveResearchToTask?: (msg: ChatMessage) => void;
   onStopStreaming: () => void;
@@ -228,6 +237,11 @@ export function CommandView({
   consolidateNotice,
   chatError,
   canRetryChat = false,
+  canUseGroqFallback = false,
+  groqFallbackConfigured = false,
+  canUseOpenRouterFallback = false,
+  openRouterFallbackConfigured = false,
+  openRouterModel,
   voiceStatus,
   listeningElapsedSec = 0,
   micPermission,
@@ -253,6 +267,8 @@ export function CommandView({
   onAttachmentError,
   onSubmitPrompt,
   onRetryChat,
+  onRetryWithGroq,
+  onRetryWithOpenRouter,
   onSaveResearchToMemory,
   onSaveResearchToTask,
   onStopStreaming,
@@ -785,13 +801,53 @@ export function CommandView({
                       {msg.role === 'user' ? 'You' : msg.agentName}
                     </span>
                     {msg.role === 'assistant' && (
-                      <span
-                        data-testid="message-agent-label"
-                        className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700/80 text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
-                      >
-                        {msg.routingCategory ??
-                          routingCategoryFromAgentId(msg.agentId, msg.routingReason)}
-                      </span>
+                      <>
+                        <span
+                          data-testid="message-agent-label"
+                          className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700/80 text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+                        >
+                          {msg.routingCategory ??
+                            routingCategoryFromAgentId(msg.agentId, msg.routingReason)}
+                        </span>
+                        {(() => {
+                          const providerLabel = formatProviderBadgeLabel(
+                            msg.provider,
+                            msg.modelUsed
+                          );
+                          return (
+                            <>
+                              <span
+                                data-testid="message-provider-label"
+                                title={
+                                  msg.modelUsed
+                                    ? `Answered by ${providerLabel} (${msg.modelUsed})`
+                                    : `Answered by ${providerLabel}`
+                                }
+                                className={`px-1.5 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap ${
+                                  providerLabel === 'Groq'
+                                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                    : providerLabel === 'OpenRouter'
+                                      ? 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300'
+                                      : providerLabel === 'Local'
+                                        ? 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                        : 'border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                                }`}
+                              >
+                                {providerLabel}
+                              </span>
+                              {msg.modelUsed && (
+                                <span
+                                  data-testid="message-model-label"
+                                  title={`Model: ${msg.modelUsed}`}
+                                  className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 font-mono text-[11px] text-slate-600 dark:text-slate-300 truncate max-w-[220px] sm:max-w-[340px]"
+                                >
+                                  {msg.modelUsed}
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </>
                     )}
                     {msg.routingReason && (
                       <>
@@ -1338,6 +1394,12 @@ export function CommandView({
                                   : 'No persistent memories matched or required.'}
                               </span>
                             </li>
+                            <li className="text-slate-700 dark:text-slate-200">
+                              <span className="font-semibold">Provider:</span>{' '}
+                              <span className="text-slate-600 dark:text-slate-300">
+                                {formatProviderBadgeLabel(msg.provider, msg.modelUsed)}
+                              </span>
+                            </li>
                             {msg.modelUsed && (
                               <li className="text-slate-700 dark:text-slate-200">
                                 <span className="font-semibold">Model:</span>{' '}
@@ -1414,6 +1476,17 @@ export function CommandView({
                         {streamingState.routingCategory && (
                           <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200">
                             {streamingState.routingCategory}
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded bg-blue-500/10 border border-blue-500/30 text-[11px] font-medium text-blue-700 dark:text-blue-300">
+                          {formatProviderBadgeLabel(
+                            streamingState.provider,
+                            streamingState.modelUsed
+                          )}
+                        </span>
+                        {streamingState.modelUsed && (
+                          <span className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 font-mono text-[11px] text-slate-600 dark:text-slate-300 truncate max-w-[200px] sm:max-w-[300px]">
+                            {streamingState.modelUsed}
                           </span>
                         )}
                         <span>· {streamingState.routingReason}</span>
@@ -1652,6 +1725,43 @@ export function CommandView({
                 >
                   <span className="min-w-0 flex-1">{chatError || voiceError}</span>
                   <div className="flex items-center gap-2 shrink-0">
+                    {chatError && canUseGroqFallback && onRetryWithGroq && (
+                      <button
+                        type="button"
+                        data-testid="chat-groq-fallback-button"
+                        onClick={onRetryWithGroq}
+                        disabled={isSending}
+                        title={
+                          groqFallbackConfigured
+                            ? 'Ask Groq using only the current chat text (no saved memories, files, or live search)'
+                            : 'Groq fallback needs GROQ_API_KEY configured on the server'
+                        }
+                        className="min-h-[32px] px-3 py-1 rounded-md border border-emerald-600/40 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <span>
+                          {privateMode ? 'Try with Groq (text only)' : 'Try with Groq'}
+                        </span>
+                      </button>
+                    )}
+                    {chatError &&
+                      !privateMode &&
+                      canUseOpenRouterFallback &&
+                      onRetryWithOpenRouter && (
+                        <button
+                          type="button"
+                          data-testid="chat-openrouter-fallback-button"
+                          onClick={onRetryWithOpenRouter}
+                          disabled={isSending}
+                          title={
+                            openRouterFallbackConfigured
+                              ? `Ask OpenRouter (${openRouterModel || ':free model'}) using only the current chat text (no saved memories, files, or Private Mode)`
+                              : 'OpenRouter fallback needs OPENROUTER_API_KEY configured on the server'
+                          }
+                          className="min-h-[32px] px-3 py-1 rounded-md border border-violet-600/40 bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <span>Try with OpenRouter</span>
+                        </button>
+                      )}
                     {chatError && canRetryChat && onRetryChat && (
                       <button
                         type="button"

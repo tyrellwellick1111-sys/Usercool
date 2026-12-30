@@ -1,6 +1,7 @@
 import { detectSensitiveData } from './jarvisLogic.ts';
+import type { OpenRouterFreeModel } from './types.ts';
 
-export type AIProviderId = 'gemini' | 'groq' | 'claude' | 'grok';
+export type AIProviderId = 'gemini' | 'groq' | 'openrouter' | 'claude' | 'grok';
 
 export type ProviderBillingTier = 'free' | 'paid' | 'manual';
 
@@ -18,6 +19,7 @@ export type ProviderErrorKind =
   | 'auth'
   | 'network'
   | 'timeout'
+  | 'outage'
   | 'private_mode_blocked'
   | 'paid_approval_required'
   | 'not_connected'
@@ -80,6 +82,7 @@ export const MANUAL_HANDOFF_LABEL = 'Manual handoff, not a live call';
 const SECRET_PATTERN_RES: RegExp[] = [
   /AIza[0-9A-Za-z_-]{20,}/g,
   /gsk_[0-9A-Za-z]{16,}/g,
+  /sk-or-v1-[0-9A-Za-z_-]{16,}/g,
   /sk-ant-[0-9A-Za-z_-]{16,}/g,
   /sk-[0-9A-Za-z_-]{16,}/g,
   /xai-[0-9A-Za-z_-]{16,}/g,
@@ -122,6 +125,7 @@ function extractMentionedProviders(text: string): AIProviderId[] {
     { id: 'claude', re: /\bclaude\b/i },
     { id: 'grok', re: /\bgrok\b/i },
     { id: 'groq', re: /\bgroq\b/i },
+    { id: 'openrouter', re: /\bopen\s*router\b/i },
   ];
   for (const p of patterns) {
     const m = p.re.exec(text);
@@ -242,6 +246,20 @@ export function parseProviderCommand(rawInput: string): ProviderCommandIntent {
     return {
       kind: 'ask_provider',
       target: 'groq',
+      prompt: remainder,
+      taskHint: detectTaskHint(text),
+    };
+  }
+
+  const openRouterMatch =
+    /^(?:please\s+)?(?:ask|use|send\s+(?:this\s+)?(?:task\s+)?to)\s+open\s*router\b(?:\s+(?:for|about|to|this|research|coding|task|question))*\b([\s\S]*)$/i.exec(
+      text
+    );
+  if (openRouterMatch) {
+    const remainder = stripLeadingPromptPunctuation(openRouterMatch[1] ?? '');
+    return {
+      kind: 'ask_provider',
+      target: 'openrouter',
       prompt: remainder,
       taskHint: detectTaskHint(text),
     };
@@ -412,6 +430,21 @@ export function classifyProviderError(
   }
 
   if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    /\b(unavailable|high\s+demand|overloaded|outage|service\s+unavailable|internal\s+error)\b/i.test(
+      lower
+    )
+  ) {
+    return {
+      kind: 'outage',
+      message: 'The provider is temporarily unavailable due to high demand or an outage.',
+      retryable: true,
+    };
+  }
+
+  if (
     err instanceof TypeError ||
     /\b(failed\s+to\s+fetch|fetch\s+failed|econnrefused|enotfound|econnreset|network\s+error|offline)\b/i.test(
       lower
@@ -430,3 +463,297 @@ export function classifyProviderError(
     retryable: false,
   };
 }
+
+export function isGroqFallbackEligibleError(
+  err: unknown,
+  statusCode?: number
+): { eligible: boolean; kind: ProviderErrorKind; retryable: boolean } {
+  const classified = classifyProviderError(err, statusCode);
+  const eligible =
+    classified.kind === 'quota' ||
+    classified.kind === 'rate_limit' ||
+    classified.kind === 'timeout' ||
+    classified.kind === 'outage' ||
+    classified.kind === 'network';
+  return {
+    eligible,
+    kind: classified.kind,
+    retryable: classified.retryable,
+  };
+}
+
+export function buildGroqSafeChatPayload(params: {
+  prompt: string;
+  agentName?: string;
+  privateMode?: boolean;
+  allowTextOnlyInPrivateMode?: boolean;
+}): {
+  prompt: string;
+  systemInstruction: string;
+  privateMode: boolean;
+  allowTextOnlyInPrivateMode: boolean;
+  hasAttachment: false;
+  maxTokens: number;
+} {
+  const cleanPrompt = String(params.prompt ?? '').trim().slice(0, 4000);
+  const roleLabel = String(params.agentName ?? 'Jarvis')
+    .replace(/[^\w\s-]/g, '')
+    .trim() || 'Jarvis';
+
+  const systemInstruction = [
+    `You are ${roleLabel}, answering the user's current chat message via Groq fallback.`,
+    'Strict privacy & capability boundaries:',
+    '- Answer ONLY from the current user message below and general knowledge.',
+    '- You have NO access to saved memories, personal files, uploaded attachments, chat history, or live web search.',
+    '- Keep attachments and live web search on Gemini/Tavily: never pretend to read attached files, never invent URLs or live search results, and clearly say if live web data or file access is needed.',
+    '- Reply concisely in the same language or style the user wrote in (English, Hindi, or Hinglish).',
+  ].join('\n');
+
+  return {
+    prompt: cleanPrompt,
+    systemInstruction,
+    privateMode: Boolean(params.privateMode),
+    allowTextOnlyInPrivateMode: Boolean(
+      params.privateMode && params.allowTextOnlyInPrivateMode
+    ),
+    hasAttachment: false,
+    maxTokens: 1200,
+  };
+}
+
+export const DEFAULT_OPENROUTER_FREE_MODEL = 'google/gemma-4-31b-it:free';
+
+const OPENROUTER_MODEL_SLUG_RE = /^[a-zA-Z0-9~._:/-]+$/;
+
+function isZeroOpenRouterPrice(raw: unknown): boolean {
+  if (raw === undefined || raw === null || raw === '') return false;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw === 0;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed === 0;
+  }
+  return false;
+}
+
+export function isStrictFreeOpenRouterModel(
+  modelId: unknown,
+  pricing?: {
+    prompt?: unknown;
+    completion?: unknown;
+    request?: unknown;
+    image?: unknown;
+  } | null
+): boolean {
+  if (typeof modelId !== 'string') return false;
+  const trimmed = modelId.trim();
+  if (!trimmed || trimmed.length > 160) return false;
+  if (!OPENROUTER_MODEL_SLUG_RE.test(trimmed)) return false;
+  if (!trimmed.endsWith(':free')) return false;
+
+  if (pricing && typeof pricing === 'object') {
+    if (!isZeroOpenRouterPrice(pricing.prompt)) return false;
+    if (!isZeroOpenRouterPrice(pricing.completion)) return false;
+    if (
+      pricing.request !== undefined &&
+      pricing.request !== null &&
+      pricing.request !== '' &&
+      !isZeroOpenRouterPrice(pricing.request)
+    ) {
+      return false;
+    }
+    if (
+      pricing.image !== undefined &&
+      pricing.image !== null &&
+      pricing.image !== '' &&
+      !isZeroOpenRouterPrice(pricing.image)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function normalizeOpenRouterFreeModelId(
+  modelId: unknown,
+  fallback: string = DEFAULT_OPENROUTER_FREE_MODEL
+): string {
+  if (typeof modelId === 'string') {
+    const trimmed = modelId.trim();
+    if (isStrictFreeOpenRouterModel(trimmed)) {
+      return trimmed;
+    }
+  }
+  return fallback;
+}
+
+export function filterStrictFreeOpenRouterModels(
+  rawList: unknown
+): OpenRouterFreeModel[] {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set<string>();
+  const out: OpenRouterFreeModel[] = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const pricing =
+      rec.pricing && typeof rec.pricing === 'object'
+        ? (rec.pricing as Record<string, unknown>)
+        : null;
+    if (!pricing) continue;
+    if (!isStrictFreeOpenRouterModel(rec.id, pricing)) continue;
+
+    const id = String(rec.id).trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const name =
+      typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim().slice(0, 140)
+        : id;
+    const ctx =
+      typeof rec.context_length === 'number' &&
+      Number.isFinite(rec.context_length) &&
+      rec.context_length > 0
+        ? Math.round(rec.context_length)
+        : typeof rec.contextLength === 'number' &&
+            Number.isFinite(rec.contextLength) &&
+            rec.contextLength > 0
+          ? Math.round(rec.contextLength)
+          : null;
+
+    out.push({
+      id,
+      name,
+      contextLength: ctx,
+      pricing: {
+        prompt: String(pricing.prompt ?? '0'),
+        completion: String(pricing.completion ?? '0'),
+      },
+    });
+  }
+
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
+}
+
+export function buildOpenRouterSafeChatPayload(params: {
+  prompt: string;
+  model: string;
+  agentName?: string;
+}): {
+  prompt: string;
+  model: string;
+  systemInstruction: string;
+  privateMode: false;
+  hasAttachment: false;
+  maxTokens: number;
+} {
+  const cleanPrompt = String(params.prompt ?? '').trim().slice(0, 4000);
+  const roleLabel =
+    String(params.agentName ?? 'Jarvis')
+      .replace(/[^\w\s-]/g, '')
+      .trim() || 'Jarvis';
+
+  const systemInstruction = [
+    `You are ${roleLabel}, answering the user's current chat message via OpenRouter (:free model only).`,
+    'Strict privacy & capability boundaries:',
+    '- Answer ONLY from the current user message below and general knowledge.',
+    '- You have NO access to saved memories, personal files, uploaded attachments, chat history, or live web search.',
+    '- Never pretend to read attached files, never invent URLs or live search results, and clearly say if live web data or file access is needed.',
+    '- Reply concisely in the same language or style the user wrote in (English, Hindi, or Hinglish).',
+  ].join('\n');
+
+  return {
+    prompt: cleanPrompt,
+    model: String(params.model ?? '').trim(),
+    systemInstruction,
+    privateMode: false,
+    hasAttachment: false,
+    maxTokens: 1200,
+  };
+}
+
+export function formatProviderBadgeLabel(
+  provider?: string,
+  modelUsed?: string
+): 'Gemini' | 'Groq' | 'OpenRouter' | 'Local' | 'Claude' | 'Grok' {
+  if (provider === 'groq') return 'Groq';
+  if (provider === 'openrouter') return 'OpenRouter';
+  if (provider === 'local' || modelUsed === 'local-command') return 'Local';
+  if (provider === 'claude') return 'Claude';
+  if (provider === 'grok') return 'Grok';
+  if (provider === 'gemini') return 'Gemini';
+  if (modelUsed && modelUsed.trim().endsWith(':free')) return 'OpenRouter';
+  if (modelUsed && /gpt-oss|llama|mixtral|groq/i.test(modelUsed)) return 'Groq';
+  return 'Gemini';
+}
+
+export function resolveRequestedChatProvider(params: {
+  bodyProvider?: unknown;
+  prompt: string;
+}): {
+  requestedProvider: 'gemini' | 'groq' | 'openrouter';
+  providerPrompt: string;
+  explicitCommandTarget: 'groq' | 'openrouter' | null;
+} {
+  if (params.bodyProvider === 'groq') {
+    return {
+      requestedProvider: 'groq',
+      providerPrompt: params.prompt,
+      explicitCommandTarget: null,
+    };
+  }
+  if (params.bodyProvider === 'openrouter') {
+    return {
+      requestedProvider: 'openrouter',
+      providerPrompt: params.prompt,
+      explicitCommandTarget: null,
+    };
+  }
+  const cmdIntent =
+    params.bodyProvider === undefined
+      ? parseProviderCommand(params.prompt)
+      : { kind: 'none' as const };
+  if (cmdIntent.kind === 'ask_provider' && cmdIntent.target === 'groq') {
+    return {
+      requestedProvider: 'groq',
+      providerPrompt: cmdIntent.prompt || '',
+      explicitCommandTarget: 'groq',
+    };
+  }
+  if (cmdIntent.kind === 'ask_provider' && cmdIntent.target === 'openrouter') {
+    return {
+      requestedProvider: 'openrouter',
+      providerPrompt: cmdIntent.prompt || '',
+      explicitCommandTarget: 'openrouter',
+    };
+  }
+  return {
+    requestedProvider: 'gemini',
+    providerPrompt: params.prompt,
+    explicitCommandTarget: null,
+  };
+}
+
+export function extractFallbackModelFromToolDetail(
+  toolName?: string,
+  detail?: string
+): string | undefined {
+  if (
+    toolName !== 'provider_fallback_groq' &&
+    toolName !== 'provider_fallback_openrouter' &&
+    toolName !== 'model_quota_fallback'
+  ) {
+    return undefined;
+  }
+  if (typeof detail !== 'string') return undefined;
+  const match = /(?:Model|Active fallback model):\s*([^\s·]+)/i.exec(detail);
+  return match?.[1]?.trim() || undefined;
+}
+

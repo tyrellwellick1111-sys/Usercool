@@ -7,10 +7,12 @@ import type {
 
 export interface ProviderGenerateRequest {
   prompt: string;
+  model?: string;
   systemInstruction?: string;
   maxTokens?: number;
   temperature?: number;
   privateMode?: boolean;
+  allowTextOnlyInPrivateMode?: boolean;
   hasAttachment?: boolean;
   attachmentApproved?: boolean;
   paidUseApproved?: boolean;

@@ -105,7 +105,7 @@ export function createGroqProvider(
     ): Promise<ProviderGenerateResult> {
       const model = getModel();
 
-      if (req.privateMode) {
+      if (req.privateMode && !req.allowTextOnlyInPrivateMode) {
         return {
           ok: false,
           providerId: 'groq',

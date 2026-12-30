@@ -1,11 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildGroqSafeChatPayload,
   buildManualHandoffMessage,
+  buildOpenRouterSafeChatPayload,
   classifyProviderError,
+  DEFAULT_OPENROUTER_FREE_MODEL,
+  extractFallbackModelFromToolDetail,
+  filterStrictFreeOpenRouterModels,
+  formatProviderBadgeLabel,
+  isGroqFallbackEligibleError,
+  isStrictFreeOpenRouterModel,
   MANUAL_HANDOFF_LABEL,
+  normalizeOpenRouterFreeModelId,
   parseProviderCommand,
   redactSecretPatterns,
+  resolveRequestedChatProvider,
   sanitizePromptForExternalHandoff,
 } from './providerUtils.ts';
 
@@ -129,4 +139,163 @@ test('classifyProviderError classifies quota, rate limit, auth, timeout, and net
     ),
     false
   );
+
+  const outage = classifyProviderError(
+    new Error('503 Service Unavailable: model is currently overloaded due to high demand'),
+    503
+  );
+  assert.equal(outage.kind, 'outage');
+  assert.equal(outage.retryable, true);
 });
+
+test('isGroqFallbackEligibleError allows quota/rate_limit/timeout/outage/network and rejects auth errors', () => {
+  assert.equal(
+    isGroqFallbackEligibleError(new Error('RESOURCE_EXHAUSTED quota'), 429).eligible,
+    true
+  );
+  assert.equal(
+    isGroqFallbackEligibleError(new Error('Too many requests'), 429).eligible,
+    true
+  );
+  assert.equal(
+    isGroqFallbackEligibleError(new Error('Request timed out'), 504).eligible,
+    true
+  );
+  assert.equal(
+    isGroqFallbackEligibleError(new Error('High demand'), 503).eligible,
+    true
+  );
+  assert.equal(
+    isGroqFallbackEligibleError(new TypeError('Failed to fetch')).eligible,
+    true
+  );
+  assert.equal(
+    isGroqFallbackEligibleError(new Error('Invalid API key'), 401).eligible,
+    false
+  );
+  assert.equal(
+    isGroqFallbackEligibleError(new Error('Bad request syntax'), 400).eligible,
+    false
+  );
+});
+
+test('buildGroqSafeChatPayload keeps only current chat text and formatProviderBadgeLabel formats badges', () => {
+  const payload = buildGroqSafeChatPayload({
+    prompt: 'Explain photosynthesis briefly',
+    agentName: 'Jarvis',
+    privateMode: true,
+    allowTextOnlyInPrivateMode: true,
+  });
+
+  assert.equal(payload.prompt, 'Explain photosynthesis briefly');
+  assert.equal(payload.hasAttachment, false);
+  assert.equal(payload.privateMode, true);
+  assert.equal(payload.allowTextOnlyInPrivateMode, true);
+  assert.match(payload.systemInstruction, /NO access to saved memories/i);
+  assert.match(payload.systemInstruction, /attachments and live web search on Gemini\/Tavily/i);
+
+  assert.equal(formatProviderBadgeLabel('groq', 'openai/gpt-oss-20b'), 'Groq');
+  assert.equal(formatProviderBadgeLabel('openrouter', 'google/gemma-4-31b-it:free'), 'OpenRouter');
+  assert.equal(formatProviderBadgeLabel('gemini', 'gemini-3.5-flash-lite'), 'Gemini');
+  assert.equal(formatProviderBadgeLabel('local', 'local-command'), 'Local');
+  assert.equal(formatProviderBadgeLabel(undefined, 'openai/gpt-oss-20b'), 'Groq');
+  assert.equal(formatProviderBadgeLabel(undefined, 'nvidia/nemotron-3.5-lightning:free'), 'OpenRouter');
+});
+
+test('OpenRouter enforces strict :free suffix, rejects paid/dynamic models, parses command, and redacts keys', () => {
+  assert.equal(isStrictFreeOpenRouterModel('google/gemma-4-31b-it:free', { prompt: '0', completion: '0' }), true);
+  assert.equal(isStrictFreeOpenRouterModel('~recursive/flint-latest:free', { prompt: 0, completion: 0 }), true);
+  assert.equal(isStrictFreeOpenRouterModel('openai/gpt-4o', { prompt: '0.000005', completion: '0.000015' }), false);
+  assert.equal(isStrictFreeOpenRouterModel('openrouter/free', { prompt: '0', completion: '0' }), false);
+  assert.equal(isStrictFreeOpenRouterModel('some/paid:free', { prompt: '0.000001', completion: '0' }), false);
+  assert.equal(isStrictFreeOpenRouterModel('some/dynamic:free', { prompt: '-1', completion: '0' }), false);
+
+  assert.equal(
+    normalizeOpenRouterFreeModelId('openai/gpt-4o'),
+    DEFAULT_OPENROUTER_FREE_MODEL
+  );
+  assert.equal(
+    normalizeOpenRouterFreeModelId('nvidia/nemotron-3.5-lightning:free'),
+    'nvidia/nemotron-3.5-lightning:free'
+  );
+
+  const filtered = filterStrictFreeOpenRouterModels([
+    {
+      id: 'google/gemma-4-31b-it:free',
+      name: 'Gemma 4 31B (free)',
+      context_length: 262144,
+      pricing: { prompt: '0', completion: '0' },
+    },
+    {
+      id: 'anthropic/claude-3.5-sonnet',
+      name: 'Claude 3.5 Sonnet',
+      context_length: 200000,
+      pricing: { prompt: '0.000003', completion: '0.000015' },
+    },
+    {
+      id: 'openrouter/free',
+      name: 'Free Router',
+      context_length: 200000,
+      pricing: { prompt: '0', completion: '0' },
+    },
+  ]);
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0]?.id, 'google/gemma-4-31b-it:free');
+
+  const parsedOr = parseProviderCommand('ask OpenRouter: explain osmosis briefly');
+  assert.equal(parsedOr.kind, 'ask_provider');
+  if (parsedOr.kind === 'ask_provider') {
+    assert.equal(parsedOr.target, 'openrouter');
+    assert.equal(parsedOr.prompt, 'explain osmosis briefly');
+  }
+
+  assert.equal(
+    redactSecretPatterns('Failed with sk-or-v1-1234567890abcdefghijklmnop').includes('sk-or-v1-1234567890'),
+    false
+  );
+
+  const safeOrPayload = buildOpenRouterSafeChatPayload({
+    prompt: 'Explain binary search',
+    model: 'google/gemma-4-31b-it:free',
+    agentName: 'Jarvis',
+  });
+  assert.equal(safeOrPayload.privateMode, false);
+  assert.equal(safeOrPayload.hasAttachment, false);
+  assert.match(safeOrPayload.systemInstruction, /NO access to saved memories/i);
+});
+
+test('resolveRequestedChatProvider routes ask Groq and ask OpenRouter commands and extracts fallback model headers', () => {
+  const groqAsk = resolveRequestedChatProvider({
+    prompt: 'ask Groq: explain ATP synthesis briefly',
+  });
+  assert.equal(groqAsk.requestedProvider, 'groq');
+  assert.equal(groqAsk.providerPrompt, 'explain ATP synthesis briefly');
+  assert.equal(groqAsk.explicitCommandTarget, 'groq');
+
+  const orAsk = resolveRequestedChatProvider({
+    prompt: 'ask OpenRouter: list 3 study tips',
+  });
+  assert.equal(orAsk.requestedProvider, 'openrouter');
+  assert.equal(orAsk.providerPrompt, 'list 3 study tips');
+
+  const normal = resolveRequestedChatProvider({ prompt: 'Hello Jarvis' });
+  assert.equal(normal.requestedProvider, 'gemini');
+  assert.equal(normal.providerPrompt, 'Hello Jarvis');
+
+  assert.equal(
+    extractFallbackModelFromToolDetail(
+      'provider_fallback_groq',
+      'Provider: Groq · Model: openai/gpt-oss-20b · No saved memories, files, or history sent'
+    ),
+    'openai/gpt-oss-20b'
+  );
+  assert.equal(
+    extractFallbackModelFromToolDetail(
+      'provider_fallback_openrouter',
+      'Provider: OpenRouter · Model: google/gemma-4-31b-it:free · No saved memories'
+    ),
+    'google/gemma-4-31b-it:free'
+  );
+  assert.equal(extractFallbackModelFromToolDetail('save_memory', 'Model: ignored'), undefined);
+});
+

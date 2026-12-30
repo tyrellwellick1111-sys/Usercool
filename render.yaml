@@ -20,6 +20,9 @@ services:
       # Optional free-tier live web search fallback (1,000 credits/month, no credit card required)
       - key: TAVILY_API_KEY
         sync: false
-      # Optional: uncomment only if you configure free-tier Groq runtime fallback
-      # - key: GROQ_API_KEY
-      #   sync: false
+      # Optional free-tier Groq runtime fallback (server-side only; model: openai/gpt-oss-20b)
+      - key: GROQ_API_KEY
+        sync: false
+      # Optional free-tier OpenRouter fallback (server-side only; strictly ":free" models only)
+      - key: OPENROUTER_API_KEY
+        sync: false

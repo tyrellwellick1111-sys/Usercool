@@ -17,6 +17,7 @@ import type { GenerateStudyPackApiResponse } from './components/StudyView';
 import { TopBar, type WorkspaceTab } from './components/TopBar';
 import { useCloudSync } from './hooks/useCloudSync';
 import { useVoiceEngine, type VoiceStatus } from './hooks/useVoiceEngine';
+import { extractFallbackModelFromToolDetail } from './shared/providerUtils';
 
 const AgentsView = lazy(() =>
   import('./components/AgentsView').then((m) => ({ default: m.AgentsView }))
@@ -208,6 +209,12 @@ export default function App() {
     researchMode: ResearchMode;
     fromMic: boolean;
     isQuotaError: boolean;
+    offerGroqFallback?: boolean;
+    groqConfigured?: boolean;
+    offerOpenRouterFallback?: boolean;
+    openRouterConfigured?: boolean;
+    openRouterModel?: string;
+    fallbackReasonKind?: string;
   } | null>(null);
   const lastFailedChatRef = useRef(lastFailedChat);
   lastFailedChatRef.current = lastFailedChat;
@@ -536,9 +543,17 @@ export default function App() {
         fromMic?: boolean;
         attachmentOverride?: FileAttachment | null;
         researchModeOverride?: ResearchMode;
+        providerOverride?: 'gemini' | 'groq' | 'openrouter';
       }
     ) => {
       if (!workspace || !activeSession || isSending) return;
+      const isExplicitGroq = options?.providerOverride === 'groq';
+      const isExplicitOpenRouter = options?.providerOverride === 'openrouter';
+      const isNonGeminiOverride = isExplicitGroq || isExplicitOpenRouter;
+      if (isExplicitOpenRouter && privateMode) {
+        setChatError('Private Mode is ON: nothing is sent to OpenRouter.');
+        return;
+      }
       const text = (overridePrompt ?? composerRef.current?.getText() ?? '').trim();
       const cameFromMicHint = Boolean(
         options?.fromMic || (!overridePrompt && lastInputSourceRef.current === 'mic')
@@ -567,15 +582,17 @@ export default function App() {
         return;
       }
 
-      const attached = stripHeavyAttachmentState(
-        options && 'attachmentOverride' in options
-          ? options.attachmentOverride ?? null
-          : overridePrompt
-            ? voiceFileDecision.status === 'use_attachment'
-              ? fileAttachment
-              : null
-            : fileAttachment
-      );
+      const attached = isNonGeminiOverride
+        ? null
+        : stripHeavyAttachmentState(
+            options && 'attachmentOverride' in options
+              ? options.attachmentOverride ?? null
+              : overridePrompt
+                ? voiceFileDecision.status === 'use_attachment'
+                  ? fileAttachment
+                  : null
+                : fileAttachment
+          );
       const activeResearchMode = options?.researchModeOverride ?? researchMode;
       if (!text && !attached) return;
 
@@ -782,7 +799,23 @@ export default function App() {
       // Show "Thinking..." immediately upon send
       setStreamingState({
         agentName: 'Jarvis Core',
-        routingReason: isPrivateTurn ? 'Private Mode · Thinking...' : 'Thinking...',
+        routingReason: isExplicitOpenRouter
+          ? `Asking OpenRouter (${workspace.securitySettings.openRouterModel || 'free model'}, text only)...`
+          : isExplicitGroq
+            ? isPrivateTurn
+              ? 'Private Mode · Asking Groq (text only)...'
+              : 'Asking Groq (current chat text only)...'
+            : isPrivateTurn
+              ? 'Private Mode · Thinking...'
+              : 'Thinking...',
+        provider: isExplicitOpenRouter
+          ? 'openrouter'
+          : isExplicitGroq
+            ? 'groq'
+            : undefined,
+        ...(isExplicitOpenRouter && workspace.securitySettings.openRouterModel
+          ? { modelUsed: workspace.securitySettings.openRouterModel }
+          : {}),
         subtasks: [],
         toolsUsed: [],
         text: '',
@@ -864,7 +897,16 @@ export default function App() {
 
       const restoreFailedInput = (
         errText: string,
-        opts?: { isQuotaError?: boolean; allowRetry?: boolean }
+        opts?: {
+          isQuotaError?: boolean;
+          allowRetry?: boolean;
+          offerGroqFallback?: boolean;
+          groqConfigured?: boolean;
+          offerOpenRouterFallback?: boolean;
+          openRouterConfigured?: boolean;
+          openRouterModel?: string;
+          fallbackReasonKind?: string;
+        }
       ) => {
         if (!isCurrentTurn()) {
           return;
@@ -903,6 +945,14 @@ export default function App() {
               isQuotaError: Boolean(
                 opts?.isQuotaError || isQuotaErrorMessage(errText)
               ),
+              offerGroqFallback: Boolean(opts?.offerGroqFallback),
+              groqConfigured: Boolean(opts?.groqConfigured),
+              offerOpenRouterFallback: Boolean(
+                !isPrivateTurn && opts?.offerOpenRouterFallback
+              ),
+              openRouterConfigured: Boolean(opts?.openRouterConfigured),
+              openRouterModel: opts?.openRouterModel,
+              fallbackReasonKind: opts?.fallbackReasonKind,
             });
           }
         }
@@ -916,9 +966,10 @@ export default function App() {
       abortControllerRef.current = controller;
 
       try {
-        const hydratedAttachment = attached
-          ? await hydrateAttachmentForRequest(attached)
-          : null;
+        const hydratedAttachment =
+          !isNonGeminiOverride && attached
+            ? await hydrateAttachmentForRequest(attached)
+            : null;
         const res = await authFetch('/api/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -930,6 +981,12 @@ export default function App() {
             researchMode: activeResearchMode,
             privateMode: isPrivateTurn,
             clientNowMs: Date.now(),
+            ...(options?.providerOverride
+              ? { provider: options.providerOverride }
+              : {}),
+            ...(isExplicitOpenRouter && workspace.securitySettings.openRouterModel
+              ? { openRouterModel: workspace.securitySettings.openRouterModel }
+              : {}),
             ...(isPrivateTurn ? { ephemeralHistory: ephemeralHistorySnapshot } : {}),
             ...(hydratedAttachment ? { fileAttachment: hydratedAttachment } : {}),
           }),
@@ -940,10 +997,24 @@ export default function App() {
           const data = (await res.json().catch(() => ({}))) as {
             error?: string;
             isQuotaError?: boolean;
+            offerGroqFallback?: boolean;
+            groqConfigured?: boolean;
+            offerOpenRouterFallback?: boolean;
+            openRouterConfigured?: boolean;
+            openRouterModel?: string;
+            fallbackReasonKind?: string;
           };
           restoreFailedInput(
             data.error || formatUserFriendlyError({ status: res.status }, 'chat'),
-            { isQuotaError: Boolean(data.isQuotaError || res.status === 429) }
+            {
+              isQuotaError: Boolean(data.isQuotaError || res.status === 429),
+              offerGroqFallback: Boolean(data.offerGroqFallback),
+              groqConfigured: Boolean(data.groqConfigured),
+              offerOpenRouterFallback: Boolean(data.offerOpenRouterFallback),
+              openRouterConfigured: Boolean(data.openRouterConfigured),
+              openRouterModel: data.openRouterModel,
+              fallbackReasonKind: data.fallbackReasonKind,
+            }
           );
           return;
         }
@@ -994,6 +1065,14 @@ export default function App() {
                 : undefined,
               modelUsed:
                 typeof payload.modelUsed === 'string' ? payload.modelUsed : undefined,
+              provider:
+                typeof payload.provider === 'string'
+                  ? (payload.provider as ChatMessage['provider'])
+                  : isExplicitOpenRouter
+                    ? 'openrouter'
+                    : isExplicitGroq
+                      ? 'groq'
+                      : undefined,
               toolsUsed: [],
               text: '',
             });
@@ -1015,9 +1094,22 @@ export default function App() {
             );
           } else if (eventName === 'tool') {
             const toolExec = payload as unknown as AgentToolExecution;
+            const fallbackModel = extractFallbackModelFromToolDetail(
+              toolExec.name,
+              toolExec.detail
+            );
             setStreamingState((prev) =>
               prev
-                ? { ...prev, toolsUsed: [...prev.toolsUsed, toolExec] }
+                ? {
+                    ...prev,
+                    ...(toolExec.name === 'provider_fallback_groq'
+                      ? { provider: 'groq' as const }
+                      : toolExec.name === 'provider_fallback_openrouter'
+                        ? { provider: 'openrouter' as const }
+                        : {}),
+                    ...(fallbackModel ? { modelUsed: fallbackModel } : {}),
+                    toolsUsed: [...prev.toolsUsed, toolExec],
+                  }
                 : prev
             );
           } else if (eventName === 'done') {
@@ -1078,6 +1170,18 @@ export default function App() {
                 isQuotaError: Boolean(
                   payload.isQuotaError || payload.status === 429
                 ),
+                offerGroqFallback: Boolean(payload.offerGroqFallback),
+                groqConfigured: Boolean(payload.groqConfigured),
+                offerOpenRouterFallback: Boolean(payload.offerOpenRouterFallback),
+                openRouterConfigured: Boolean(payload.openRouterConfigured),
+                openRouterModel:
+                  typeof payload.openRouterModel === 'string'
+                    ? payload.openRouterModel
+                    : undefined,
+                fallbackReasonKind:
+                  typeof payload.fallbackReasonKind === 'string'
+                    ? payload.fallbackReasonKind
+                    : undefined,
               }
             );
           }
@@ -1158,6 +1262,36 @@ export default function App() {
       researchModeOverride: retryDraft.researchMode,
     });
   }, [fileAttachment, isSending, lastFailedChat, submitCommand]);
+
+  const handleRetryWithGroq = useCallback(() => {
+    if (!lastFailedChat || isSending) return;
+    const retryDraft = lastFailedChat;
+    setLastFailedChat(null);
+    if ((composerRef.current?.getText() ?? '').trim() === retryDraft.prompt.trim()) {
+      composerRef.current?.clear();
+    }
+    void submitCommand(retryDraft.prompt, {
+      fromMic: retryDraft.fromMic,
+      attachmentOverride: null,
+      researchModeOverride: retryDraft.researchMode,
+      providerOverride: 'groq',
+    });
+  }, [isSending, lastFailedChat, submitCommand]);
+
+  const handleRetryWithOpenRouter = useCallback(() => {
+    if (!lastFailedChat || isSending || privateMode) return;
+    const retryDraft = lastFailedChat;
+    setLastFailedChat(null);
+    if ((composerRef.current?.getText() ?? '').trim() === retryDraft.prompt.trim()) {
+      composerRef.current?.clear();
+    }
+    void submitCommand(retryDraft.prompt, {
+      fromMic: retryDraft.fromMic,
+      attachmentOverride: null,
+      researchModeOverride: retryDraft.researchMode,
+      providerOverride: 'openrouter',
+    });
+  }, [isSending, lastFailedChat, privateMode, submitCommand]);
 
   const voice = useVoiceEngine({
     voiceSettings: defaultVoiceSettings,
@@ -3550,6 +3684,16 @@ export default function App() {
             consolidateNotice={consolidateNotice}
             chatError={chatError}
             canRetryChat={Boolean(lastFailedChat && chatError)}
+            canUseGroqFallback={Boolean(lastFailedChat?.offerGroqFallback && chatError)}
+            groqFallbackConfigured={Boolean(lastFailedChat?.groqConfigured)}
+            canUseOpenRouterFallback={Boolean(
+              lastFailedChat?.offerOpenRouterFallback && chatError && !privateMode
+            )}
+            openRouterFallbackConfigured={Boolean(lastFailedChat?.openRouterConfigured)}
+            openRouterModel={
+              lastFailedChat?.openRouterModel ??
+              workspace.securitySettings.openRouterModel
+            }
             voiceStatus={voice.status}
             listeningElapsedSec={voice.listeningElapsedSec}
             micPermission={voice.micPermission}
@@ -3584,6 +3728,8 @@ export default function App() {
             onAttachmentError={handleAttachmentError}
             onSubmitPrompt={(override) => void submitCommand(override)}
             onRetryChat={handleRetryLastChat}
+            onRetryWithGroq={handleRetryWithGroq}
+            onRetryWithOpenRouter={handleRetryWithOpenRouter}
             onSaveResearchToMemory={(msg) => void handleSaveResearchToMemory(msg)}
             onSaveResearchToTask={(msg) => void handleSaveResearchToTask(msg)}
             onStopStreaming={stopStreaming}
@@ -3842,6 +3988,7 @@ export default function App() {
             onExportFullBackup={handleExportFullBackup}
             onRestoreFullBackup={handleRestoreFullBackup}
             cloudSync={cloudSync}
+            authFetch={authFetch}
           />
         )}
 

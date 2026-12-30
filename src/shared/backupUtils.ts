@@ -22,6 +22,7 @@ import {
   DEFAULT_NUDGE_SETTINGS,
   normalizeNudgeSettings,
 } from './proactiveUtils.ts';
+import { normalizeOpenRouterFreeModelId } from './providerUtils.ts';
 import type {
   AutomationRoutine,
   MemoryItem,
@@ -92,6 +93,7 @@ export function buildFullBackupPayload(
     requireMemoryApproval: Boolean(workspace.securitySettings?.requireMemoryApproval),
     allowWebGrounding: workspace.securitySettings?.allowWebGrounding !== false,
     liteMode: Boolean(workspace.securitySettings?.liteMode),
+    autoGroqFallback: Boolean(workspace.securitySettings?.autoGroqFallback),
   };
   const safeNudgeSettings = normalizeNudgeSettings(
     workspace.nudgeSettings ?? DEFAULT_NUDGE_SETTINGS
@@ -165,6 +167,8 @@ function normalizeSecuritySettingsForRestore(raw: unknown): SecuritySettings {
     allowWebGrounding:
       typeof obj.allowWebGrounding === 'boolean' ? obj.allowWebGrounding : true,
     liteMode: Boolean(obj.liteMode),
+    autoGroqFallback: Boolean(obj.autoGroqFallback),
+    openRouterModel: normalizeOpenRouterFreeModelId(obj.openRouterModel),
   };
 }
 
