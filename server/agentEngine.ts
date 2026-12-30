@@ -142,6 +142,8 @@ import { searchLibraryHybrid } from './libraryStore.ts';
 import { createId } from './memoryStore.ts';
 
 const memorySearchCache = createMemorySearchCache(100);
+const LIVE_HYDROGEN_COOLDOWN_MS = 180_000;
+let liveHydrogenCooldownUntilMs = 0;
 
 export function getMemoryCacheStats() {
   return memorySearchCache.getStats();
@@ -1296,6 +1298,19 @@ export async function runAgentTurn(params: {
         liteMode,
         researchMode,
       });
+  const isLiveDefaultClient = geminiClient === (ai as unknown as GeminiClientLike);
+  let hydrogenCooldownFallbackReason: string | null = null;
+  if (
+    isLiveDefaultClient &&
+    !liteMode &&
+    !fastPath &&
+    activeModel === 'gemini-4-hydrogen' &&
+    Date.now() < liveHydrogenCooldownUntilMs
+  ) {
+    activeModel = 'gemini-3.5-flash-lite';
+    hydrogenCooldownFallbackReason =
+      'Switched from gemini-4-hydrogen to free-tier gemini-3.5-flash-lite (recent high-demand cooldown)';
+  }
   const attemptedModels: string[] = [];
 
   onModelSelected?.({ modelUsed: activeModel, fastPath });
@@ -1476,6 +1491,16 @@ export async function runAgentTurn(params: {
     onTool?.(entry);
   };
 
+  if (hydrogenCooldownFallbackReason) {
+    recordTool({
+      name: 'model_quota_fallback',
+      summary: hydrogenCooldownFallbackReason,
+      status: 'verified',
+      verified: true,
+      detail: 'Active fallback model: gemini-3.5-flash-lite',
+    });
+  }
+
   const runTavilyFallback = async (
     rawQuery: string
   ): Promise<{ ok: boolean; formattedContext?: string; error?: string; sources?: GroundingSource[]; answer?: string; results?: unknown[] }> => {
@@ -1568,6 +1593,7 @@ export async function runAgentTurn(params: {
     withSearch: boolean,
     modelName: string
   ) => {
+    currentRoundDeltaEmitted = false;
     const callStartedAt = Date.now();
     let roundFirstTokenMs: number | null = null;
     let roundText = '';
@@ -1700,6 +1726,7 @@ export async function runAgentTurn(params: {
               overallFirstTokenMs = Date.now() - startedAt;
             }
             roundText += chunk.text;
+            currentRoundDeltaEmitted = true;
             onDelta(chunk.text);
           }
         }
@@ -1776,6 +1803,7 @@ export async function runAgentTurn(params: {
     );
 
   let finalText = '';
+  let currentRoundDeltaEmitted = false;
   const maxToolRounds =
     fastPath || isSingleCallTaskCommand ? 1 : delegationDepth > 0 ? 3 : 5;
 
@@ -1888,6 +1916,14 @@ export async function runAgentTurn(params: {
             allowSearch && !searchGroundingCooldown.isUnavailable(cooldownNowMs);
         }
 
+        if (
+          isLiveDefaultClient &&
+          activeModel === 'gemini-4-hydrogen' &&
+          (parsed.status === 503 || parsed.status === 504)
+        ) {
+          liveHydrogenCooldownUntilMs = Date.now() + LIVE_HYDROGEN_COOLDOWN_MS;
+        }
+
         // At most ONE quick fallback to alternate model (no repeated retry loops)
         const fallback =
           attemptedModels.length < 1
@@ -1899,7 +1935,7 @@ export async function runAgentTurn(params: {
               })
             : null;
 
-        if (fallback && (round === 0 || finalText === '')) {
+        if (fallback && !currentRoundDeltaEmitted) {
           console.warn('[Jarvis] Quick model fallback activated:', {
             agentId: agent.id,
             fromModel: activeModel,
@@ -1925,9 +1961,11 @@ export async function runAgentTurn(params: {
 
         if (
           groundingActive &&
-          round === 0 &&
-          finalText === '' &&
-          (parsed.status === 403 || parsed.status === 500 || parsed.status === 504)
+          !currentRoundDeltaEmitted &&
+          (parsed.status === 400 ||
+            parsed.status === 403 ||
+            parsed.status === 500 ||
+            parsed.status === 504)
         ) {
           console.warn('[Jarvis] Search grounding fallback activated:', {
             agentId: agent.id,
@@ -1935,7 +1973,6 @@ export async function runAgentTurn(params: {
             ...extractSafeErrorTelemetry(err),
           });
           groundingActive = false;
-          searchGroundingFallbackUsed = true;
           sourceMap.clear();
           executedSearchQueries.clear();
           if (parsed.status === 403) {
@@ -1944,13 +1981,26 @@ export async function runAgentTurn(params: {
               cooldownNowMs
             );
           }
+          if (!tavilyLiveUsed && tavilyConfiguredFn()) {
+            const tavilyRes = await runTavilyFallback(
+              suggestedSearchQueries[0] || prompt
+            );
+            if (tavilyRes.ok && tavilyRes.formattedContext) {
+              const lastMsg = contents[contents.length - 1];
+              if (lastMsg && lastMsg.role === 'user' && Array.isArray(lastMsg.parts)) {
+                lastMsg.parts.unshift({ text: tavilyRes.formattedContext });
+              }
+              continue;
+            }
+          }
+          searchGroundingFallbackUsed = true;
           recordTool({
             name: 'web_grounding_fallback',
             summary: LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
             status: 'verified',
             verified: true,
           });
-          if (!fallbackNoticeEmitted) {
+          if (!fallbackNoticeEmitted && !currentRoundDeltaEmitted && round === 0 && finalText === '') {
             onDelta?.(`${SEARCH_GROUNDING_FALLBACK_NOTICE}\n\n`);
             fallbackNoticeEmitted = true;
           }
@@ -2698,100 +2748,116 @@ export async function runAgentTurn(params: {
               subagentCallsCount += 1;
               delegatedAgents.add(targetAgent.id);
 
-              const subOutput = await runAgentTurn({
-                agent: targetAgent,
-                prompt: subtask,
-                history: context.recentHistory.slice(-4),
-                workspace,
-                activeSessionId,
-                researchMode,
-                privateMode,
-                abortSignal,
-                delegationDepth: delegationDepth + 1,
-                geminiClient,
-                retryDelayMs,
-                timeoutMs,
-                nowMs: params.nowMs,
-                searchGroundingCooldown,
-                quotaTracker,
-                onTool: (subExec) => {
-                  onTool?.({
-                    ...subExec,
-                    agentId: targetAgent.id,
-                  });
-                },
-              });
+              try {
+                const subOutput = await runAgentTurn({
+                  agent: targetAgent,
+                  prompt: subtask,
+                  history: context.recentHistory.slice(-4),
+                  workspace,
+                  activeSessionId,
+                  researchMode,
+                  privateMode,
+                  abortSignal,
+                  delegationDepth: delegationDepth + 1,
+                  geminiClient,
+                  retryDelayMs,
+                  timeoutMs,
+                  nowMs: params.nowMs,
+                  searchGroundingCooldown,
+                  quotaTracker,
+                  onTool: (subExec) => {
+                    onTool?.({
+                      ...subExec,
+                      agentId: targetAgent.id,
+                    });
+                  },
+                });
 
-              // Merge verified specialist side effects into orchestrator working workspace & outputs
-              for (const m of subOutput.addedMemories) {
-                if (!workspace.memories.some((x) => x.id === m.id)) {
-                  workspace.memories.unshift(m);
-                  addedMemories.unshift(m);
+                // Merge verified specialist side effects into orchestrator working workspace & outputs
+                for (const m of subOutput.addedMemories) {
+                  if (!workspace.memories.some((x) => x.id === m.id)) {
+                    workspace.memories.unshift(m);
+                    addedMemories.unshift(m);
+                  }
                 }
-              }
-              for (const m of subOutput.updatedMemories) {
-                const idx = workspace.memories.findIndex((x) => x.id === m.id);
-                if (idx !== -1) workspace.memories[idx] = m;
-                updatedMemories.push(m);
-              }
-              for (const t of subOutput.addedTasks) {
-                if (!workspace.tasks.some((x) => x.id === t.id)) {
-                  workspace.tasks.unshift(t);
-                  addedTasks.unshift(t);
+                for (const m of subOutput.updatedMemories) {
+                  const idx = workspace.memories.findIndex((x) => x.id === m.id);
+                  if (idx !== -1) workspace.memories[idx] = m;
+                  updatedMemories.push(m);
                 }
-              }
-              for (const t of subOutput.updatedTasks) {
-                const idx = workspace.tasks.findIndex((x) => x.id === t.id);
-                if (idx !== -1) workspace.tasks[idx] = t;
-                updatedTasks.push(t);
-              }
-              for (const tid of subOutput.completedTaskIds) {
-                const found = workspace.tasks.find((x) => x.id === tid);
-                if (found) found.status = 'completed';
-                completedTaskIds.push(tid);
-              }
-              for (const deletedId of subOutput.deletedTaskIds) {
-                workspace.tasks = workspace.tasks.filter((x) => x.id !== deletedId);
-                if (!deletedTaskIds.includes(deletedId)) {
-                  deletedTaskIds.push(deletedId);
+                for (const t of subOutput.addedTasks) {
+                  if (!workspace.tasks.some((x) => x.id === t.id)) {
+                    workspace.tasks.unshift(t);
+                    addedTasks.unshift(t);
+                  }
                 }
-              }
-              for (const n of subOutput.addedNotes) {
-                if (!workspace.notes.some((x) => x.id === n.id)) {
-                  workspace.notes.unshift(n);
-                  addedNotes.unshift(n);
+                for (const t of subOutput.updatedTasks) {
+                  const idx = workspace.tasks.findIndex((x) => x.id === t.id);
+                  if (idx !== -1) workspace.tasks[idx] = t;
+                  updatedTasks.push(t);
                 }
-              }
-              for (const act of subOutput.queuedActions) {
-                queuedActions.push(act);
-              }
-              for (const src of subOutput.sources) {
-                sourceMap.set(src.uri, src);
-              }
-              for (const sq of subOutput.searchQueries ?? []) {
-                executedSearchQueries.add(sq);
-              }
-              for (const rid of subOutput.recalledMemoryIds) {
-                recalledIdSet.add(rid);
-              }
-              for (const subExec of subOutput.toolsUsed) {
-                toolsUsed.push(subExec);
-              }
+                for (const tid of subOutput.completedTaskIds) {
+                  const found = workspace.tasks.find((x) => x.id === tid);
+                  if (found) found.status = 'completed';
+                  completedTaskIds.push(tid);
+                }
+                for (const deletedId of subOutput.deletedTaskIds) {
+                  workspace.tasks = workspace.tasks.filter((x) => x.id !== deletedId);
+                  if (!deletedTaskIds.includes(deletedId)) {
+                    deletedTaskIds.push(deletedId);
+                  }
+                }
+                for (const n of subOutput.addedNotes) {
+                  if (!workspace.notes.some((x) => x.id === n.id)) {
+                    workspace.notes.unshift(n);
+                    addedNotes.unshift(n);
+                  }
+                }
+                for (const act of subOutput.queuedActions) {
+                  queuedActions.push(act);
+                }
+                for (const src of subOutput.sources) {
+                  sourceMap.set(src.uri, src);
+                }
+                for (const sq of subOutput.searchQueries ?? []) {
+                  executedSearchQueries.add(sq);
+                }
+                for (const rid of subOutput.recalledMemoryIds) {
+                  recalledIdSet.add(rid);
+                }
+                for (const subExec of subOutput.toolsUsed) {
+                  toolsUsed.push(subExec);
+                }
 
-              toolSummary = `Delegated to ${targetAgent.name}: "${subtask.slice(0, 56)}${subtask.length > 56 ? '...' : ''}"`;
-              toolResult = {
-                delegated: true,
-                agentId: targetAgent.id,
-                agentName: targetAgent.name,
-                modelUsed: subOutput.modelUsed,
-                summary: subOutput.replyText,
-                toolsExecuted: subOutput.toolsUsed.map((t) => ({
-                  name: t.name,
-                  summary: t.summary,
-                  verified: t.verified,
-                })),
-                sources: subOutput.sources,
-              };
+                toolSummary = `Delegated to ${targetAgent.name}: "${subtask.slice(0, 56)}${subtask.length > 56 ? '...' : ''}"`;
+                toolResult = {
+                  delegated: true,
+                  agentId: targetAgent.id,
+                  agentName: targetAgent.name,
+                  modelUsed: subOutput.modelUsed,
+                  summary: subOutput.replyText,
+                  toolsExecuted: subOutput.toolsUsed.map((t) => ({
+                    name: t.name,
+                    summary: t.summary,
+                    verified: t.verified,
+                  })),
+                  sources: subOutput.sources,
+                };
+              } catch (subErr) {
+                const parsedSubErr = parseGeminiErrorDetails(subErr);
+                console.warn('[Jarvis] Subagent delegation failed gracefully:', {
+                  agentId: targetAgent.id,
+                  ...extractSafeErrorTelemetry(subErr),
+                });
+                toolSummary = `Delegation to ${targetAgent.name} failed (${parsedSubErr.status})`;
+                toolResult = {
+                  delegated: false,
+                  agentId: targetAgent.id,
+                  agentName: targetAgent.name,
+                  error: parsedSubErr.message,
+                  note: 'The specialist agent hit a temporary upstream error. Answer directly using your own knowledge or available tools, and note if live verification was unavailable.',
+                };
+              }
             }
           }
         } else if (name === 'run_web_search') {
@@ -2887,23 +2953,17 @@ export async function runAgentTurn(params: {
               if (parsedErr.status === 429) {
                 quotaTracker.record429();
               }
+              if (
+                isLiveDefaultClient &&
+                searchModel === 'gemini-4-hydrogen' &&
+                (parsedErr.status === 503 || parsedErr.status === 504)
+              ) {
+                liveHydrogenCooldownUntilMs = Date.now() + LIVE_HYDROGEN_COOLDOWN_MS;
+              }
+
+              let finalSearchErr: unknown | null = null;
               if (isSearchGroundingQuotaError(searchErr, { searchToolAttached: true })) {
-                searchGroundingCooldown.markUnavailable(
-                  LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
-                  cooldownNowMs
-                );
-                groundingActive = false;
-                searchGroundingFallbackUsed = true;
-                sourceMap.clear();
-                executedSearchQueries.clear();
-                toolSummary = LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE;
-                toolResult = {
-                  searched: false,
-                  groundingUnavailable: true,
-                  error: LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
-                  note: 'Answer without live search, clearly state that this answer may be out of date and is not from live sources, and never invent sources or links.',
-                };
-                searchResponse = null;
+                finalSearchErr = searchErr;
               } else {
                 const fallback = resolveModelFallback({
                   currentModel: searchModel,
@@ -2936,37 +2996,48 @@ export async function runAgentTurn(params: {
                     if (parseGeminiErrorDetails(retrySearchErr).status === 429) {
                       quotaTracker.record429();
                     }
-                    if (
-                      isSearchGroundingQuotaError(retrySearchErr, {
-                        searchToolAttached: true,
-                      })
-                    ) {
-                      searchGroundingCooldown.markUnavailable(
-                        LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
-                        cooldownNowMs
-                      );
-                      groundingActive = false;
-                      searchGroundingFallbackUsed = true;
-                      sourceMap.clear();
-                      executedSearchQueries.clear();
-                      toolSummary = LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE;
-                      toolResult = {
-                        searched: false,
-                        groundingUnavailable: true,
-                        error: LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
-                        note: 'Answer without live search, clearly state that this answer may be out of date and is not from live sources, and never invent sources or links.',
-                      };
-                      searchResponse = null;
-                    } else {
-                      throw retrySearchErr;
-                    }
+                    finalSearchErr = retrySearchErr;
                   }
-                } else if (parsedErr.status === 429) {
+                } else {
+                  finalSearchErr = searchErr;
+                }
+              }
+
+              if (finalSearchErr && !searchResponse) {
+                const parsedFinalErr = parseGeminiErrorDetails(finalSearchErr);
+                const isQuotaOrForbidden =
+                  isSearchGroundingQuotaError(finalSearchErr, { searchToolAttached: true }) ||
+                  parsedFinalErr.status === 429 ||
+                  parsedFinalErr.status === 403;
+                if (isQuotaOrForbidden) {
                   searchGroundingCooldown.markUnavailable(
                     LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
                     cooldownNowMs
                   );
-                  groundingActive = false;
+                }
+                groundingActive = false;
+
+                let recoveredByTavily = false;
+                if (!tavilyLiveUsed && tavilyConfiguredFn()) {
+                  const tavilyToolRes = await runTavilyFallback(
+                    focus ? `${query} ${focus}` : query
+                  );
+                  if (tavilyToolRes.ok) {
+                    recoveredByTavily = true;
+                    toolSummary = `Searched live web via Tavily for "${query}"`;
+                    toolResult = {
+                      searched: true,
+                      provider: 'tavily',
+                      query,
+                      summary: tavilyToolRes.answer || '',
+                      results: tavilyToolRes.results ?? [],
+                      sources: tavilyToolRes.sources ?? [],
+                      note: 'Answer strictly from these verified live Tavily results and cite only these exact source URLs.',
+                    };
+                  }
+                }
+
+                if (!recoveredByTavily) {
                   searchGroundingFallbackUsed = true;
                   sourceMap.clear();
                   executedSearchQueries.clear();
@@ -2974,13 +3045,11 @@ export async function runAgentTurn(params: {
                   toolResult = {
                     searched: false,
                     groundingUnavailable: true,
-                    error: LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
+                    error: parsedFinalErr.message || LIVE_WEB_SEARCH_UNAVAILABLE_MESSAGE,
                     note: 'Answer without live search, clearly state that this answer may be out of date and is not from live sources, and never invent sources or links.',
                   };
-                  searchResponse = null;
-                } else {
-                  throw searchErr;
                 }
+                searchResponse = null;
               }
             }
 

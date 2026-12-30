@@ -1447,6 +1447,7 @@ async function startServer() {
               allowSearch,
               delegationDepth: 0,
               liteMode,
+              researchMode: ctx.researchMode,
             });
 
       const quotaGuard = getActiveQuotaGuardStatus();
@@ -1480,43 +1481,52 @@ async function startServer() {
       });
 
       let turnResult: AgentTurnOutput;
-      if (localTurn) {
-        for (const t of localTurn.toolsUsed) {
-          sendEvent('tool', t);
+      const keepaliveTimer = setInterval(() => {
+        if (!res.writableEnded && !controller.signal.aborted) {
+          res.write(': keepalive\n\n');
         }
-        sendEvent('delta', { text: localTurn.replyText });
-        turnResult = localTurn;
-      } else {
-        const historyForModel = ctx.privateMode
-          ? ctx.ephemeralHistory
-          : ctx.targetSession.messages.map((m) => ({
-              role: m.role,
-              content: m.content,
-            }));
+      }, 15_000);
+      try {
+        if (localTurn) {
+          for (const t of localTurn.toolsUsed) {
+            sendEvent('tool', t);
+          }
+          sendEvent('delta', { text: localTurn.replyText });
+          turnResult = localTurn;
+        } else {
+          const historyForModel = ctx.privateMode
+            ? ctx.ephemeralHistory
+            : ctx.targetSession.messages.map((m) => ({
+                role: m.role,
+                content: m.content,
+              }));
 
-        turnResult = await runAgentTurn({
-          agent: ctx.activeAgent,
-          prompt: ctx.effectivePrompt,
-          history: historyForModel,
-          workspace: ctx.snapshot,
-          activeSessionId: ctx.targetSession.id,
-          preferredAgentId: ctx.preferredAgentId,
-          routingDecision: ctx.routing,
-          researchMode: ctx.researchMode,
-          privateMode: ctx.privateMode,
-          imageAttachment: ctx.imageAttachment,
-          fileAttachment: ctx.fileAttachment,
-          libraryDocuments: libraryData.documents,
-          libraryChunks: libraryData.chunks,
-          now: ctx.clientNow,
-          abortSignal: controller.signal,
-          onDelta: (deltaText) => {
-            sendEvent('delta', { text: deltaText });
-          },
-          onTool: (toolExec) => {
-            sendEvent('tool', toolExec);
-          },
-        });
+          turnResult = await runAgentTurn({
+            agent: ctx.activeAgent,
+            prompt: ctx.effectivePrompt,
+            history: historyForModel,
+            workspace: ctx.snapshot,
+            activeSessionId: ctx.targetSession.id,
+            preferredAgentId: ctx.preferredAgentId,
+            routingDecision: ctx.routing,
+            researchMode: ctx.researchMode,
+            privateMode: ctx.privateMode,
+            imageAttachment: ctx.imageAttachment,
+            fileAttachment: ctx.fileAttachment,
+            libraryDocuments: libraryData.documents,
+            libraryChunks: libraryData.chunks,
+            now: ctx.clientNow,
+            abortSignal: controller.signal,
+            onDelta: (deltaText) => {
+              sendEvent('delta', { text: deltaText });
+            },
+            onTool: (toolExec) => {
+              sendEvent('tool', toolExec);
+            },
+          });
+        }
+      } finally {
+        clearInterval(keepaliveTimer);
       }
 
       updateModelAndFallbackTelemetry(turnResult);
@@ -1595,6 +1605,12 @@ async function startServer() {
       });
       res.end();
     } catch (err) {
+      if (controller.signal.aborted) {
+        if (!res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
       const formatted = formatGeminiError(err, 'POST /api/chat/stream');
       if (!res.headersSent) {
         res.status(formatted.status).json({

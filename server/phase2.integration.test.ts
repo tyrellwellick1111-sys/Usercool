@@ -1656,3 +1656,178 @@ test('Research Quick vs Deep integration: distinct prompt depth, maxOutputTokens
   assert.equal(captured[4].systemInstruction.includes('detailed, well-structured'), true);
   assert.equal(captured[4].maxOutputTokens, 2048);
 });
+
+test('Stream resilience: round > 0 falls back on 503 after round 0 emitted text, delegation errors recover gracefully, and run_web_search handles 503 without throwing', async () => {
+  const workspace = makeWorkspace();
+  const architect = workspace.agents.find((a) => a.id === 'architect')!;
+
+  // 1. Round > 0 fallback when round 0 streamed text + functionCall and round 1 hits 503 on gemini-4-hydrogen
+  let round1StreamCount = 0;
+  const roundFallbackClient: GeminiClientLike = {
+    models: {
+      generateContent: async () => {
+        throw new Error('Unexpected non-stream');
+      },
+      generateContentStream: async (params) => {
+        const model = String(params.model);
+        round1StreamCount += 1;
+        if (round1StreamCount === 1) {
+          assert.equal(model, 'gemini-4-hydrogen');
+          async function* gen0() {
+            yield makeFunctionResponse(
+              [{ id: 'fc-calc', name: 'calculate_math', args: { expression: '12 * 8' } }],
+              'Checking the calculation...'
+            );
+          }
+          return gen0();
+        }
+        if (round1StreamCount === 2) {
+          assert.equal(model, 'gemini-4-hydrogen');
+          throw new Error(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: 'UNAVAILABLE',
+                message: 'This model is currently experiencing high demand.',
+              },
+            })
+          );
+        }
+        assert.equal(model, 'gemini-3.5-flash-lite');
+        async function* genFallback() {
+          yield makeTextResponse('Result is 96.');
+        }
+        return genFallback();
+      },
+    },
+  };
+
+  let streamedOut = '';
+  const roundTurn = await runAgentTurn({
+    agent: architect,
+    prompt: 'Calculate 12 * 8 and design the module.',
+    history: [],
+    workspace,
+    onDelta: (d) => {
+      streamedOut += d;
+    },
+    geminiClient: roundFallbackClient,
+    retryDelayMs: 0,
+  });
+
+  assert.equal(roundTurn.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(streamedOut.includes('Result is 96.'), true);
+  assert.equal(roundTurn.toolsUsed.some((t) => t.name === 'model_quota_fallback'), true);
+
+  // 2. delegate_to_agent sub-agent failure recovers gracefully so parent completes
+  const orchestrator = workspace.agents.find((a) => a.id === 'orchestrator')!;
+  let parentCalls = 0;
+  const failingSubagentClient: GeminiClientLike = {
+    models: {
+      generateContent: async () => {
+        // Subagent calls use generateContent (no onDelta passed to subagent) and fail with 503 on both models
+        throw new Error(
+          JSON.stringify({
+            error: { code: 503, status: 'UNAVAILABLE', message: 'Upstream overloaded' },
+          })
+        );
+      },
+      generateContentStream: async () => {
+        parentCalls += 1;
+        if (parentCalls === 1) {
+          async function* genCall() {
+            yield makeFunctionResponse([
+              {
+                id: 'fc-del-1',
+                name: 'delegate_to_agent',
+                args: { agentId: 'architect', subtask: 'Review service boundaries' },
+              },
+            ]);
+          }
+          return genCall();
+        }
+        async function* genRecovered() {
+          yield makeTextResponse('Handled directly after specialist error.');
+        }
+        return genRecovered();
+      },
+    },
+  };
+
+  let orchDelta = '';
+  const delegatedTurn = await runAgentTurn({
+    agent: orchestrator,
+    prompt: 'Coordinate architect to analyze the architecture, remember key findings, and create a task list.',
+    history: [],
+    workspace,
+    onDelta: (d) => {
+      orchDelta += d;
+    },
+    geminiClient: failingSubagentClient,
+    retryDelayMs: 0,
+  });
+
+  assert.equal(orchDelta.includes('Handled directly'), true);
+  assert.equal(
+    delegatedTurn.toolsUsed.some(
+      (t) => t.name === 'delegate_to_agent' && t.summary.includes('failed')
+    ),
+    true
+  );
+
+  // 3. run_web_search upstream 503 failure returns groundingUnavailable cleanly without throwing
+  const research = workspace.agents.find((a) => a.id === 'research')!;
+  let streamRound = 0;
+  const failingSearchToolClient: GeminiClientLike = {
+    models: {
+      generateContent: async () => {
+        throw new Error(
+          JSON.stringify({
+            error: { code: 503, status: 'UNAVAILABLE', message: 'Search model overloaded' },
+          })
+        );
+      },
+      generateContentStream: async () => {
+        streamRound += 1;
+        if (streamRound === 1) {
+          async function* genSearchCall() {
+            yield makeFunctionResponse([
+              {
+                id: 'fc-ws-1',
+                name: 'run_web_search',
+                args: { query: 'latest ai benchmark' },
+              },
+            ]);
+          }
+          return genSearchCall();
+        }
+        async function* genNoLive() {
+          yield makeTextResponse('Live search is currently unavailable; answering from general knowledge.');
+        }
+        return genNoLive();
+      },
+    },
+  };
+
+  const searchFallbackTurn = await runAgentTurn({
+    agent: research,
+    prompt: 'Do a deep web research report on the latest AI benchmarks',
+    history: [],
+    workspace,
+    researchMode: 'deep',
+    onDelta: () => {},
+    geminiClient: failingSearchToolClient,
+    retryDelayMs: 0,
+  });
+
+  assert.equal(searchFallbackTurn.sources.length, 0);
+  assert.equal(
+    searchFallbackTurn.replyText.includes('Live search is currently unavailable'),
+    true
+  );
+  assert.equal(
+    searchFallbackTurn.toolsUsed.some((t) => t.name === 'run_web_search'),
+    true
+  );
+});
+
