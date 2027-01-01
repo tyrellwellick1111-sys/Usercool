@@ -2535,13 +2535,16 @@ export function scrubSecretsFromText(text: string): string {
   let scrubbed = String(text ?? '')
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
     .replace(
-      /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+      /\b(?:gsk_[A-Za-z0-9]{12,}|tvly-[A-Za-z0-9_-]{12,}|xai-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
       '[REDACTED]'
     )
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
 
   const envSecrets = [
     typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : '',
+    typeof process !== 'undefined' ? process.env?.GROQ_API_KEY : '',
+    typeof process !== 'undefined' ? process.env?.OPENROUTER_API_KEY : '',
+    typeof process !== 'undefined' ? process.env?.TAVILY_API_KEY : '',
     typeof process !== 'undefined' ? process.env?.ADMIN_PASSCODE : '',
     typeof process !== 'undefined' ? process.env?.SESSION_SECRET : '',
   ];

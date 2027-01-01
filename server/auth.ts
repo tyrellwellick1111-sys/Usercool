@@ -30,6 +30,70 @@ function pruneRevokedTokens(now: number): void {
   }
 }
 
+export function getClientIpKey(rawIp: unknown): string {
+  if (typeof rawIp !== 'string') return 'local';
+  const trimmed = rawIp.trim();
+  if (!trimmed) return 'local';
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
+
+const WEAK_SECRET_SUBSTRINGS = new Set([
+  'my_admin_passcode',
+  'my_session_secret',
+  'changeme',
+  'change-me',
+  'password',
+  'password123',
+  'password12345678',
+  'admin123456789012',
+  '1234567890123456',
+  '0000000000000000',
+  'secret',
+  'session_secret',
+  'default',
+  'jarvis',
+]);
+
+export function isWeakSecretValue(value: string, minLength: number): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length < minLength) return true;
+  if (WEAK_SECRET_SUBSTRINGS.has(trimmed.toLowerCase())) return true;
+  // Reject repeated single-character or ultra-low-entropy values
+  const uniqueChars = new Set(trimmed).size;
+  if (uniqueChars < 6) return true;
+  return false;
+}
+
+export function assertProductionSecrets(
+  env: NodeJS.ProcessEnv = process.env
+): { ok: true } | { ok: false; errors: string[] } {
+  if (env.NODE_ENV !== 'production') {
+    return { ok: true };
+  }
+  const errors: string[] = [];
+  const rawPasscode = env.ADMIN_PASSCODE?.trim() ?? '';
+  if (!rawPasscode || rawPasscode === 'MY_ADMIN_PASSCODE') {
+    errors.push('ADMIN_PASSCODE is missing or left as a placeholder in production.');
+  } else if (rawPasscode.length > 128) {
+    errors.push('ADMIN_PASSCODE exceeds maximum length (128 characters).');
+  } else if (isWeakSecretValue(rawPasscode, 16)) {
+    errors.push(
+      'ADMIN_PASSCODE is weak in production (must be at least 16 non-trivial characters).'
+    );
+  }
+
+  const rawSessionSecret = env.SESSION_SECRET?.trim() ?? '';
+  if (!rawSessionSecret || rawSessionSecret === 'MY_SESSION_SECRET') {
+    errors.push('SESSION_SECRET is missing or left as a placeholder in production.');
+  } else if (isWeakSecretValue(rawSessionSecret, 32)) {
+    errors.push(
+      'SESSION_SECRET is weak in production (must be at least 32 high-entropy characters).'
+    );
+  }
+
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
 export function getConfiguredEnvPasscode(): string {
   const raw = process.env.ADMIN_PASSCODE?.trim() ?? '';
   if (!raw || raw === 'MY_ADMIN_PASSCODE') {

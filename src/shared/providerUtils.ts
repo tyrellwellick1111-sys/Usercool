@@ -86,6 +86,7 @@ const SECRET_PATTERN_RES: RegExp[] = [
   /sk-ant-[0-9A-Za-z_-]{16,}/g,
   /sk-[0-9A-Za-z_-]{16,}/g,
   /xai-[0-9A-Za-z_-]{16,}/g,
+  /tvly-[0-9A-Za-z_-]{12,}/g,
   /Bearer\s+[A-Za-z0-9._-]{16,}/gi,
 ];
 

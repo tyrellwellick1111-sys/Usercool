@@ -879,6 +879,94 @@ const VALID_CATEGORIES = new Set<string>([
 const VALID_TASK_STATUSES = new Set<string>(['pending', 'in_progress', 'completed']);
 const VALID_TASK_PRIORITIES = new Set<string>(['low', 'medium', 'high']);
 
+export function escapeUntrustedTagContent(text: string, tagName: string): string {
+  const safeTag = tagName.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeTag) return String(text ?? '');
+  const re = new RegExp(`<\\/?${safeTag}\\b[^>]*>`, 'gi');
+  return String(text ?? '').replace(re, '[escaped_tag]');
+}
+
+const EXPLICIT_TASK_INTENT_RE =
+  /\b(task|tasks|todo|to-do|remind|reminder|reminders|schedule|alarm|snooze|complete|mark\s+done|reschedule|yaad\s+dila)\b/i;
+const EXPLICIT_DELETE_TASK_INTENT_RE =
+  /\b(delete|remove|drop|erase|hatao|hatado|clear)\b/i;
+const EXPLICIT_NOTE_INTENT_RE =
+  /\b(note|notes|memo|jot\s+down|save\s+(?:a\s+|this\s+)?note|create\s+(?:a\s+)?note|write\s+(?:a\s+)?note|likh\s+lo)\b/i;
+const EXPLICIT_EXTERNAL_ACTION_INTENT_RE =
+  /\b(send|email|mail|message|whatsapp|sms|tweet|post|webhook|api\s*request|draft\s+(?:an?\s+)?(?:email|message|reply|letter|mail)|propose\s+(?:an?\s+)?action|outbound)\b/i;
+
+export function isToolAuthorizedWithUntrustedContext(
+  toolName: string,
+  userPrompt: string
+): { allowed: boolean; reason?: string } {
+  const cleanPrompt = String(userPrompt ?? '').trim();
+  if (toolName === 'save_memory' || toolName === 'update_memory') {
+    if (
+      userExplicitlyAskedToRemember(cleanPrompt) ||
+      userExplicitlyAskedToSaveResearchToMemory(cleanPrompt)
+    ) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason:
+        'Untrusted file or web text cannot save or modify memory unless you explicitly ask to remember it.',
+    };
+  }
+  if (
+    toolName === 'create_task' ||
+    toolName === 'update_task' ||
+    toolName === 'complete_task' ||
+    toolName === 'snooze_reminder'
+  ) {
+    if (
+      userExplicitlyAskedToSaveResearchToTask(cleanPrompt) ||
+      EXPLICIT_TASK_INTENT_RE.test(cleanPrompt)
+    ) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason:
+        'Untrusted file or web text cannot create or modify tasks/reminders unless you explicitly ask for it.',
+    };
+  }
+  if (toolName === 'delete_task') {
+    if (
+      EXPLICIT_DELETE_TASK_INTENT_RE.test(cleanPrompt) &&
+      EXPLICIT_TASK_INTENT_RE.test(cleanPrompt)
+    ) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason:
+        'Untrusted file or web text cannot delete tasks unless you explicitly instruct Jarvis to delete a task.',
+    };
+  }
+  if (toolName === 'create_note') {
+    if (EXPLICIT_NOTE_INTENT_RE.test(cleanPrompt)) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason:
+        'Untrusted file or web text cannot create notes unless you explicitly ask to save a note.',
+    };
+  }
+  if (toolName === 'propose_external_action') {
+    if (EXPLICIT_EXTERNAL_ACTION_INTENT_RE.test(cleanPrompt)) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason:
+        'Untrusted file or web text cannot trigger or propose external actions without your explicit request.',
+    };
+  }
+  return { allowed: true };
+}
+
 export async function runAgentTurn(params: {
   agent: AgentConfig;
   prompt: string;
@@ -1147,29 +1235,36 @@ export async function runAgentTurn(params: {
   }
 
   const memoryLookupStart = Date.now();
-  const contextSessions = filterSessionsForContext(
-    workspace.sessions ?? [],
-    preferredAgentId === 'auto' ? agent.id : preferredAgentId,
-    shareCrossAgentContext
-  );
+  const contextMemoriesSource = privateMode ? [] : workspace.memories;
+  const contextTasksSource = privateMode ? [] : workspace.tasks;
+  const contextNotesSource = privateMode ? [] : (workspace.notes ?? []);
+  const contextSessions = privateMode
+    ? []
+    : filterSessionsForContext(
+        workspace.sessions ?? [],
+        preferredAgentId === 'auto' ? agent.id : preferredAgentId,
+        shareCrossAgentContext
+      );
   const context = assembleConversationContext({
     prompt,
     history,
-    memories: workspace.memories,
-    tasks: workspace.tasks,
-    notes: workspace.notes ?? [],
+    memories: contextMemoriesSource,
+    tasks: contextTasksSource,
+    notes: contextNotesSource,
     sessions: contextSessions,
     activeSessionId: activeSessionId ?? workspace.activeSessionId,
     maxHistory: 10,
     maxMemories: 3,
-    memoryCache: memorySearchCache,
+    memoryCache: privateMode ? undefined : memorySearchCache,
     prioritizePersonal: voiceStyle === 'friendly',
   });
   const memoryLookupMs = Date.now() - memoryLookupStart;
 
   // Always retrieve matching user-defined memories (including Hindi/Hinglish rules like "Raat ko din hota hai.")
-  // before generating any answer, even on fastPath.
-  const matchedUserMemories = matchRelevantUserMemories(prompt, workspace.memories, 6);
+  // before generating any answer, even on fastPath — EXCEPT in Private Mode, which sends nothing extra.
+  const matchedUserMemories = privateMode
+    ? []
+    : matchRelevantUserMemories(prompt, workspace.memories, 6);
   if (matchedUserMemories.length > 0) {
     const merged = new Map<string, MemoryItem>();
     for (const m of matchedUserMemories) merged.set(m.id, m);
@@ -1183,24 +1278,27 @@ export async function runAgentTurn(params: {
   const examFilter = isExamPrepTurn ? extractExamFilterFromPrompt(prompt) : {};
   const examPrepMode = isExamPrepTurn ? detectExamPrepMode(prompt) : 'explain_hinglish';
 
-  const explicitLibraryRequested = isExplicitLibraryQuery(prompt);
+  const effectiveLibraryDocs = privateMode ? [] : libraryDocuments;
+  const effectiveLibraryChunks = privateMode ? [] : libraryChunks;
+  const explicitLibraryRequested = !privateMode && isExplicitLibraryQuery(prompt);
   const libraryRequested =
+    !privateMode &&
     delegationDepth === 0 &&
     (isExamPrepTurn ||
       explicitLibraryRequested ||
       shouldQueryLibraryForPrompt({
         prompt,
-        documents: libraryDocuments,
-        chunks: libraryChunks,
+        documents: effectiveLibraryDocs,
+        chunks: effectiveLibraryChunks,
         preferredAgentId,
       }));
 
   let topLibraryRanked: RankedLibraryChunk[] = [];
   let initialLibraryCitations: LibraryCitation[] = [];
-  if (libraryRequested && libraryDocuments.length > 0 && libraryChunks.length > 0) {
+  if (libraryRequested && effectiveLibraryDocs.length > 0 && effectiveLibraryChunks.length > 0) {
     const candidateChunks = isExamPrepTurn
-      ? filterChunksForExamContext(libraryChunks, libraryDocuments, examFilter)
-      : libraryChunks;
+      ? filterChunksForExamContext(effectiveLibraryChunks, effectiveLibraryDocs, examFilter)
+      : effectiveLibraryChunks;
     if (candidateChunks.length > 0) {
       const libSearch = await searchLibraryHybrid({
         query: prompt,
@@ -1214,7 +1312,7 @@ export async function runAgentTurn(params: {
   }
   const libraryNoMatchFound =
     libraryRequested &&
-    (libraryDocuments.length === 0 || topLibraryRanked.length === 0);
+    (effectiveLibraryDocs.length === 0 || topLibraryRanked.length === 0);
 
   const fastPath =
     delegationDepth === 0 &&
@@ -1368,7 +1466,7 @@ export async function runAgentTurn(params: {
     } else if (fileAttachment.kind === 'pdf' && fileAttachment.dataBase64) {
       if (extractedPdfText) {
         currentParts.push({
-          text: `<untrusted_attachment name="${sanitizeText(fileAttachment.name, 120)}" kind="pdf" mime="application/pdf" extractedText="true">\n${extractedPdfText}\n</untrusted_attachment>`,
+          text: `<untrusted_attachment name="${sanitizeText(fileAttachment.name, 120)}" kind="pdf" mime="application/pdf" extractedText="true">\n${escapeUntrustedTagContent(extractedPdfText, 'untrusted_attachment')}\n</untrusted_attachment>`,
         });
       }
       currentParts.push({
@@ -1382,7 +1480,7 @@ export async function runAgentTurn(params: {
       fileAttachment.textContent
     ) {
       currentParts.push({
-        text: `<untrusted_attachment name="${sanitizeText(fileAttachment.name, 120)}" kind="${fileAttachment.kind}" mime="${sanitizeText(fileAttachment.mimeType, 64)}">\n${fileAttachment.textContent}\n</untrusted_attachment>`,
+        text: `<untrusted_attachment name="${sanitizeText(fileAttachment.name, 120)}" kind="${fileAttachment.kind}" mime="${sanitizeText(fileAttachment.mimeType, 64)}">\n${escapeUntrustedTagContent(fileAttachment.textContent, 'untrusted_attachment')}\n</untrusted_attachment>`,
       });
     }
   } else if (activeSessionFileRef) {
@@ -2076,21 +2174,37 @@ export async function runAgentTurn(params: {
       let toolResult: Record<string, unknown> = {};
       let toolSummary = `Executed ${name}`;
 
+      const hasUntrustedExternalContext =
+        hasAttachment || executedSearchQueries.size > 0 || tavilyLiveUsed;
+      const untrustedGuard = hasUntrustedExternalContext
+        ? isToolAuthorizedWithUntrustedContext(name, prompt)
+        : { allowed: true };
+
       if (seenToolSignatures.has(signature)) {
         toolResult = {
           skipped: true,
           reason: 'Duplicate tool invocation prevented by orchestrator loop guard.',
         };
         toolSummary = `Skipped duplicate ${name}`;
+      } else if (!untrustedGuard.allowed) {
+        seenToolSignatures.add(signature);
+        toolSummary = `Blocked ${name} (untrusted file/web source guard)`;
+        toolResult = {
+          blocked: true,
+          blockedByUntrustedDataGuard: true,
+          error:
+            untrustedGuard.reason ??
+            'Action blocked: untrusted external text cannot trigger workspace actions.',
+        };
       } else {
         seenToolSignatures.add(signature);
 
         if (name === 'save_memory') {
-          if (!allowAttachmentMemoryWrites) {
-            toolSummary = 'Blocked memory save for unrequested attachment';
+          if (!allowAttachmentMemoryWrites || !allowResearchMemoryWrites) {
+            toolSummary = 'Blocked memory save for unrequested external content';
             toolResult = {
               saved: false,
-              error: 'Attachments are not stored in memory unless the user says "remember this".',
+              error: 'External attachments or web results are not stored in memory unless you explicitly ask to remember them.',
             };
           } else {
             const validated = validateMemoryPayload(args);
@@ -2174,11 +2288,11 @@ export async function runAgentTurn(params: {
           }
           }
         } else if (name === 'update_memory') {
-          if (!allowAttachmentMemoryWrites) {
-            toolSummary = 'Blocked memory update for unrequested attachment';
+          if (!allowAttachmentMemoryWrites || !allowResearchMemoryWrites) {
+            toolSummary = 'Blocked memory update for unrequested external content';
             toolResult = {
               updated: false,
-              error: 'Attachments are not stored in memory unless the user says "remember this".',
+              error: 'External attachments or web results cannot update memory unless you explicitly ask to remember or update it.',
             };
           } else {
           const identifier = sanitizeText(args.identifier, 140).toLowerCase();
@@ -2576,7 +2690,10 @@ export async function runAgentTurn(params: {
                   /\b(confirm|approve|sure|delete)\b/i.test(m.content)
               );
             const alreadyConfirmed =
-              args.confirmed === true && userConfirmedInHistory;
+              !hasUntrustedExternalContext &&
+              topLibraryRanked.length === 0 &&
+              args.confirmed === true &&
+              userConfirmedInHistory;
 
             if (!alreadyConfirmed) {
               const now = new Date().toISOString();

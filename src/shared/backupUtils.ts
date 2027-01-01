@@ -22,7 +22,10 @@ import {
   DEFAULT_NUDGE_SETTINGS,
   normalizeNudgeSettings,
 } from './proactiveUtils.ts';
-import { normalizeOpenRouterFreeModelId } from './providerUtils.ts';
+import {
+  normalizeOpenRouterFreeModelId,
+  redactSecretPatterns,
+} from './providerUtils.ts';
 import type {
   AutomationRoutine,
   MemoryItem,
@@ -55,21 +58,36 @@ export interface JarvisFullBackupPayload {
 }
 
 const SECRET_KEY_RE =
-  /^(?:adminAuthHash|apiKey|api_key|geminiApiKey|passcode|password|secret|sessionToken|token|bearer)$/i;
+  /^(?:adminAuthHash|apiKey|api_key|geminiApiKey|groqApiKey|openRouterApiKey|tavilyApiKey|xaiApiKey|anthropicApiKey|openAiApiKey|passcode|password|secret|sessionToken|token|bearer|privateKey|clientSecret|refreshToken|accessToken)$/i;
+
+const PROTOTYPE_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function stripSecretFieldsDeep<T>(value: T): T {
+  if (typeof value === 'string') {
+    return redactSecretPatterns(value) as unknown as T;
+  }
   if (Array.isArray(value)) {
     return value.map((item) => stripSecretFieldsDeep(item)) as unknown as T;
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (PROTOTYPE_POLLUTION_KEYS.has(k)) continue;
       if (SECRET_KEY_RE.test(k)) continue;
       out[k] = stripSecretFieldsDeep(v);
     }
     return out as T;
   }
   return value;
+}
+
+function normalizeIsoTimestamp(value: unknown, fallbackIso: string): string {
+  if (typeof value !== 'string') return fallbackIso;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 48) return fallbackIso;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallbackIso;
+  return new Date(parsed).toISOString();
 }
 
 export function buildFullBackupPayload(
@@ -199,15 +217,18 @@ export function validateAndApplyBackupToWorkspace(params: {
     nowIso = new Date().toISOString(),
   } = params;
 
-  if (!rawBackup || typeof rawBackup !== 'object') {
+  if (!rawBackup || typeof rawBackup !== 'object' || Array.isArray(rawBackup)) {
     return {
       ok: false,
       error: 'Invalid backup file. Choose a JSON file exported by Project Jarvis.',
     };
   }
 
-  const root = rawBackup as Record<string, unknown>;
-  if (root.format !== JARVIS_BACKUP_FORMAT || root.version !== JARVIS_BACKUP_VERSION) {
+  const cleanedRoot = stripSecretFieldsDeep(rawBackup) as Record<string, unknown>;
+  if (
+    cleanedRoot.format !== JARVIS_BACKUP_FORMAT ||
+    cleanedRoot.version !== JARVIS_BACKUP_VERSION
+  ) {
     return {
       ok: false,
       error:
@@ -215,11 +236,15 @@ export function validateAndApplyBackupToWorkspace(params: {
     };
   }
 
-  if (!root.data || typeof root.data !== 'object') {
+  if (
+    !cleanedRoot.data ||
+    typeof cleanedRoot.data !== 'object' ||
+    Array.isArray(cleanedRoot.data)
+  ) {
     return { ok: false, error: 'Backup file is missing its workspace data.' };
   }
 
-  const data = root.data as Record<string, unknown>;
+  const data = cleanedRoot.data as Record<string, unknown>;
   const rawMemories = Array.isArray(data.memories) ? data.memories.slice(0, 500) : [];
   const rawTasks = Array.isArray(data.tasks) ? data.tasks.slice(0, 300) : [];
   const rawNotes = Array.isArray(data.notes) ? data.notes.slice(0, 300) : [];
@@ -262,10 +287,8 @@ export function validateAndApplyBackupToWorkspace(params: {
           ? Math.max(0, Math.round(rec.accessCount))
           : 0,
       sourceAgent: 'user',
-      createdAt:
-        typeof rec.createdAt === 'string' && rec.createdAt ? rec.createdAt : nowIso,
-      updatedAt:
-        typeof rec.updatedAt === 'string' && rec.updatedAt ? rec.updatedAt : nowIso,
+      createdAt: normalizeIsoTimestamp(rec.createdAt, nowIso),
+      updatedAt: normalizeIsoTimestamp(rec.updatedAt, nowIso),
     });
   }
 
@@ -306,10 +329,8 @@ export function validateAndApplyBackupToWorkspace(params: {
       triggeredAt: validated.data.triggeredAt ?? null,
       missed: Boolean(validated.data.missed),
       agentId: 'user',
-      createdAt:
-        typeof rec.createdAt === 'string' && rec.createdAt ? rec.createdAt : nowIso,
-      updatedAt:
-        typeof rec.updatedAt === 'string' && rec.updatedAt ? rec.updatedAt : nowIso,
+      createdAt: normalizeIsoTimestamp(rec.createdAt, nowIso),
+      updatedAt: normalizeIsoTimestamp(rec.updatedAt, nowIso),
     });
   }
 
@@ -345,10 +366,8 @@ export function validateAndApplyBackupToWorkspace(params: {
           : createIdFn('note'),
       ...validated.data,
       sourceAgent: 'user',
-      createdAt:
-        typeof rec.createdAt === 'string' && rec.createdAt ? rec.createdAt : nowIso,
-      updatedAt:
-        typeof rec.updatedAt === 'string' && rec.updatedAt ? rec.updatedAt : nowIso,
+      createdAt: normalizeIsoTimestamp(rec.createdAt, nowIso),
+      updatedAt: normalizeIsoTimestamp(rec.updatedAt, nowIso),
     });
   }
 
@@ -360,10 +379,29 @@ export function validateAndApplyBackupToWorkspace(params: {
   );
   for (const item of rawRoutines) {
     const rec =
-      item && typeof item === 'object' ? (item as Record<string, unknown>) : null;
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : null;
     if (!rec) continue;
     const validated = validateRoutinePayload(rec);
     if (!validated.ok) continue;
+
+    const routineSensitive = detectSensitiveData(
+      [
+        validated.data.title,
+        validated.data.description,
+        validated.data.plainText,
+        validated.data.voiceTrigger,
+        ...validated.data.steps.map(
+          (s) =>
+            `${s.label} ${s.params?.prompt ?? ''} ${s.params?.title ?? ''} ${s.params?.query ?? ''}`
+        ),
+      ].join(' ')
+    );
+    if (routineSensitive.hasSensitive) {
+      skippedSensitiveCount += 1;
+      continue;
+    }
 
     const isBuiltInBriefing = rec.id === DAILY_BRIEFING_ROUTINE_ID;
     if (mode === 'merge' && !isBuiltInBriefing) {
@@ -384,13 +422,12 @@ export function validateAndApplyBackupToWorkspace(params: {
       ...validated.data,
       builtIn: isBuiltInBriefing,
       lastScheduledRunDateIst:
-        typeof rec.lastScheduledRunDateIst === 'string'
+        typeof rec.lastScheduledRunDateIst === 'string' &&
+        /^\d{4}-\d{2}-\d{2}$/.test(rec.lastScheduledRunDateIst)
           ? rec.lastScheduledRunDateIst
           : null,
-      createdAt:
-        typeof rec.createdAt === 'string' && rec.createdAt ? rec.createdAt : nowIso,
-      updatedAt:
-        typeof rec.updatedAt === 'string' && rec.updatedAt ? rec.updatedAt : nowIso,
+      createdAt: normalizeIsoTimestamp(rec.createdAt, nowIso),
+      updatedAt: normalizeIsoTimestamp(rec.updatedAt, nowIso),
     });
   }
 

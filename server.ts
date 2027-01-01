@@ -127,8 +127,10 @@ import {
   executeAutomationRoutine,
 } from './server/automationEngine.ts';
 import {
+  assertProductionSecrets,
   createLoginLockoutStore,
   extractBearerToken,
+  getClientIpKey,
   getConfiguredEnvPasscode,
   hashPasscode,
   issueSessionToken,
@@ -138,6 +140,10 @@ import {
   verifyPasscodeHash,
   verifySessionToken,
 } from './server/auth.ts';
+import {
+  applySecurityHeaders,
+  createApiCorsAndCsrfMiddleware,
+} from './server/securityHeaders.ts';
 import { ai, isGeminiConfigured, ttsAi, withGeminiRetry } from './server/geminiClient.ts';
 import {
   isExplicitLibraryQuery,
@@ -186,7 +192,7 @@ const loginLockout = createLoginLockoutStore();
 
 function rateLimit(maxPerMinute: number) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = `${req.ip || 'local'}:${req.baseUrl}${req.path}`;
+    const key = `${getClientIpKey(req.ip)}:${req.baseUrl}${req.path}`;
     const decision = rateLimiter.consume(key, maxPerMinute);
     res.setHeader('X-RateLimit-Remaining', String(decision.remaining));
     if (!decision.allowed) {
@@ -295,44 +301,27 @@ function formatBytes(bytes: number): string {
 }
 
 async function startServer() {
+  if (IS_PROD) {
+    const secretCheck = assertProductionSecrets(process.env);
+    if (!secretCheck.ok) {
+      for (const msg of secretCheck.errors) {
+        console.error(`[Jarvis Startup Security] ${msg}`);
+      }
+      throw new Error(
+        'Refusing to start in production: missing or weak ADMIN_PASSCODE / SESSION_SECRET.'
+      );
+    }
+  }
+
   const app = express();
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'microphone=(self)');
-    const scriptPolicy = IS_PROD
-      ? "script-src 'self'"
-      : "script-src 'self' 'unsafe-inline'";
-    const firebaseConnectOrigins = [
-      'https://firestore.googleapis.com',
-      'https://identitytoolkit.googleapis.com',
-      'https://securetoken.googleapis.com',
-      'https://firebase.googleapis.com',
-      'https://firebaseinstallations.googleapis.com',
-    ].join(' ');
-    const connectPolicy = IS_PROD
-      ? `connect-src 'self' ${firebaseConnectOrigins}`
-      : `connect-src 'self' ws: wss: ${firebaseConnectOrigins}`;
-    res.setHeader(
-      'Content-Security-Policy',
-      [
-        "default-src 'self'",
-        scriptPolicy,
-        "worker-src 'self' blob:",
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-        "font-src 'self' https://fonts.gstatic.com data:",
-        "img-src 'self' data: blob:",
-        "media-src 'self' data: blob:",
-        connectPolicy,
-        "object-src 'none'",
-        "base-uri 'self'",
-      ].join('; ')
-    );
+  app.use((req, res, next) => {
+    applySecurityHeaders(req, res, { isProd: IS_PROD });
     next();
   });
+  app.use('/api', createApiCorsAndCsrfMiddleware());
 
   const openRouterProvider = createOpenRouterProvider();
   const providerRegistry = createDefaultProviderRegistry({
@@ -385,7 +374,7 @@ async function startServer() {
     const source = envPass ? 'env' : claimedHash ? 'claimed' : 'none';
     const token = extractBearerToken(req.headers.authorization);
     const authenticated = Boolean(verifySessionToken(token));
-    const lockout = loginLockout.getStatus(req.ip || 'local');
+    const lockout = loginLockout.getStatus(getClientIpKey(req.ip));
     res.json({
       authenticated,
       setupRequired: source === 'none',
@@ -440,7 +429,7 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', rateLimit(10), async (req, res) => {
-    const loginKey = req.ip || 'local';
+    const loginKey = getClientIpKey(req.ip);
     const lockoutStatus = loginLockout.getStatus(loginKey);
     if (lockoutStatus.locked) {
       res.setHeader('Retry-After', String(lockoutStatus.retryAfterSec));
@@ -1506,14 +1495,25 @@ async function startServer() {
               content: m.content,
             }));
 
-        const libraryData = await readLibrary();
+        const libraryData = ctx.privateMode
+          ? { documents: [], chunks: [] }
+          : await readLibrary();
+        const workspaceForTurn = ctx.privateMode
+          ? {
+              ...ctx.snapshot,
+              memories: [],
+              tasks: [],
+              notes: [],
+              sessions: [],
+            }
+          : ctx.snapshot;
 
         try {
           turnResult = await runAgentTurn({
             agent: ctx.activeAgent,
             prompt: ctx.effectivePrompt,
             history: historyForModel,
-            workspace: ctx.snapshot,
+            workspace: workspaceForTurn,
             activeSessionId: ctx.targetSession.id,
             preferredAgentId: ctx.preferredAgentId,
             routingDecision: ctx.routing,
@@ -2040,11 +2040,13 @@ async function startServer() {
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
 
-      const libraryData = localTurn
-        ? { documents: [], chunks: [] }
-        : await readLibrary();
+      const libraryData =
+        localTurn || ctx.privateMode
+          ? { documents: [], chunks: [] }
+          : await readLibrary();
       const libraryRequested =
         !localTurn &&
+        !ctx.privateMode &&
         (isExplicitLibraryQuery(ctx.effectivePrompt) ||
           shouldQueryLibraryForPrompt({
             prompt: ctx.effectivePrompt,
@@ -2144,12 +2146,22 @@ async function startServer() {
                 content: m.content,
               }));
 
+          const workspaceForTurn = ctx.privateMode
+            ? {
+                ...ctx.snapshot,
+                memories: [],
+                tasks: [],
+                notes: [],
+                sessions: [],
+              }
+            : ctx.snapshot;
+
           try {
             turnResult = await runAgentTurn({
               agent: ctx.activeAgent,
               prompt: ctx.effectivePrompt,
               history: historyForModel,
-              workspace: ctx.snapshot,
+              workspace: workspaceForTurn,
               activeSessionId: ctx.targetSession.id,
               preferredAgentId: ctx.preferredAgentId,
               routingDecision: ctx.routing,

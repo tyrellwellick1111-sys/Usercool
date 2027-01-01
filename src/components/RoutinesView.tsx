@@ -20,6 +20,7 @@ import {
   parsePlainWordRoutine,
   routineRequiresWriteConfirmation,
 } from '../shared/automationUtils';
+import { isValidHttpUrl } from '../shared/jarvisLogic';
 import type {
   AutomationRoutine,
   AutomationRunLog,
@@ -509,18 +510,20 @@ export function RoutinesView({
                   Verified Web Sources
                 </p>
                 <div className="flex flex-wrap gap-2">
-                  {activeExecution.sources.map((src) => (
-                    <a
-                      key={src.uri}
-                      href={src.uri}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <span>{src.title}</span>
-                      <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                    </a>
-                  ))}
+                  {activeExecution.sources
+                    .filter((src) => isValidHttpUrl(src.uri))
+                    .map((src) => (
+                      <a
+                        key={src.uri}
+                        href={src.uri}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <span>{src.title}</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      </a>
+                    ))}
                 </div>
               </div>
             )}
